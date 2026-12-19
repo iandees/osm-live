@@ -1,0 +1,1230 @@
+// Web viewer for osm-gpui live sessions. Protocol: docs/live-sessions.md.
+// All user-supplied text is put in the page with textContent, never innerHTML.
+
+const maplibregl = window.maplibregl;
+const $ = (id) => document.getElementById(id);
+
+const SESSION_ID = (location.pathname.match(/^\/s\/([0-9a-z]{16})\/?$/) || [])[1] || null;
+const NAME_KEY = "osm-live:name";
+const keyFor = (id) => `osm-live:key:${id}`;
+const CURSOR_MS = 66; // ~15 a second
+const VIEW_MS = 250; // ~4 a second
+const DELETED_COLOR = "#d1312b";
+const MAX_PINNED_CHAT = 25;
+
+// ------------------------------------------------------------------ state
+
+const state = {
+  self: null,
+  session: null,
+  peers: new Map(), // id -> Peer
+  edits: new Map(), // peer id -> Map(k -> EditFeature)
+  drawings: new Map(), // id -> Drawing, in the order they were added
+  chat: [], // ChatMessage, oldest first
+  cursors: new Map(), // peer id -> { target, cur, marker, el }
+  views: new Map(), // peer id -> View
+  selections: new Map(), // peer id -> [element keys]
+  following: null,
+  fitted: false,
+  ended: false,
+  drawCounter: 0,
+  colorChosen: false,
+  tool: "none",
+  pinChat: false,
+  pendingChatAt: null,
+  unread: 0,
+};
+
+let ws = null;
+let backoff = 1000;
+let reconnectTimer = null;
+let keepAliveTimer = null;
+let everWelcomed = false;
+
+const me = () => state.peers.get(state.self);
+const peerColor = (id) => state.peers.get(id)?.color || "#888888";
+const peerName = (id) => state.peers.get(id)?.name || "someone";
+
+function randomKey() {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function sessionKey() {
+  let k = localStorage.getItem(keyFor(SESSION_ID));
+  if (!k || k.length < 16 || k.length > 64) {
+    k = randomKey();
+    localStorage.setItem(keyFor(SESSION_ID), k);
+  }
+  return k;
+}
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k === "style") Object.assign(node.style, v);
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const c of children) if (c) node.append(c);
+  return node;
+}
+
+function svg(markup) {
+  // Only ever called with fixed markup from this file, plus a validated #rrggbb colour.
+  const t = document.createElement("template");
+  t.innerHTML = markup.trim();
+  return t.content.firstChild;
+}
+
+const safeColor = (c) => (/^#[0-9a-fA-F]{3,8}$/.test(c) ? c : "#888888");
+
+function toast(text, ms = 3000) {
+  const t = $("toast");
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.hidden = true), ms);
+}
+
+function setConn(kind, text) {
+  const c = $("conn");
+  c.className = `conn conn-${kind}`;
+  c.textContent = text;
+}
+
+function showOverlay(title, text) {
+  $("overlay-title").textContent = title;
+  $("overlay-text").textContent = text;
+  $("overlay").hidden = false;
+}
+
+const narrow = () => window.matchMedia("(max-width: 760px)").matches;
+
+// ------------------------------------------------------------------ map
+
+const map = new maplibregl.Map({
+  container: "map",
+  style: {
+    version: 8,
+    sources: {
+      osm: {
+        type: "raster",
+        tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+        tileSize: 256,
+        maxzoom: 19,
+        attribution: '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors',
+      },
+    },
+    layers: [{ id: "osm", type: "raster", source: "osm", paint: { "raster-saturation": -0.35, "raster-contrast": -0.05 } }],
+  },
+  center: [0, 20],
+  zoom: 1.5,
+  maxZoom: 21,
+  dragRotate: false,
+  pitchWithRotate: false,
+  attributionControl: { compact: false },
+});
+map.touchZoomRotate.disableRotation();
+map.keyboard.disableRotation();
+map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
+
+function applyPadding() {
+  if (narrow()) map.setPadding({ top: 70, bottom: 90, left: 20, right: 20 });
+  else {
+    const panel = $("panel").getBoundingClientRect().width;
+    map.setPadding({ top: 90, bottom: 30, left: 100, right: panel + 40 });
+  }
+}
+window.addEventListener("resize", applyPadding);
+
+function sdfImage(draw, size = 32) {
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff";
+  g.strokeStyle = "#fff";
+  draw(g, size);
+  return g.getImageData(0, 0, size, size);
+}
+
+const empty = () => ({ type: "FeatureCollection", features: [] });
+const radius = (lo, hi) => ["interpolate", ["linear"], ["zoom"], 12, lo, 18, hi];
+
+map.on("load", () => {
+  // Arrowhead (points up) and an X for deleted nodes, tinted per feature.
+  map.addImage(
+    "arrowhead",
+    sdfImage((g, s) => {
+      g.beginPath();
+      g.moveTo(s / 2, 2);
+      g.lineTo(s - 4, s - 4);
+      g.lineTo(4, s - 4);
+      g.closePath();
+      g.fill();
+    }),
+    { sdf: true },
+  );
+  map.addImage(
+    "xmark",
+    sdfImage((g, s) => {
+      g.lineWidth = 5;
+      g.lineCap = "round";
+      g.beginPath();
+      g.moveTo(8, 8);
+      g.lineTo(s - 8, s - 8);
+      g.moveTo(s - 8, 8);
+      g.lineTo(8, s - 8);
+      g.stroke();
+    }),
+    { sdf: true },
+  );
+
+  for (const id of ["edits", "selection", "drawings", "draft"]) map.addSource(id, { type: "geojson", data: empty() });
+
+  const role = (r) => ["==", ["get", "role"], r];
+  const st = (s) => ["==", ["get", "s"], s];
+  const color = ["get", "color"];
+
+  map.addLayer({ id: "sel-line", type: "line", source: "selection", filter: ["!=", ["geometry-type"], "Point"], paint: { "line-color": color, "line-width": 12, "line-opacity": 0.35, "line-blur": 2 }, layout: { "line-join": "round", "line-cap": "round" } });
+  map.addLayer({ id: "sel-point", type: "circle", source: "selection", filter: ["==", ["geometry-type"], "Point"], paint: { "circle-color": color, "circle-opacity": 0.3, "circle-radius": radius(9, 14), "circle-blur": 0.3 } });
+
+  map.addLayer({ id: "edits-fill", type: "fill", source: "edits", filter: ["all", role("fill"), ["!", st("deleted")]], paint: { "fill-color": color, "fill-opacity": ["case", st("created"), 0.22, 0.12] } });
+  map.addLayer({ id: "edits-deleted-fill", type: "fill", source: "edits", filter: ["all", role("fill"), st("deleted")], paint: { "fill-color": DELETED_COLOR, "fill-opacity": 0.07 } });
+  map.addLayer({ id: "edits-halo", type: "line", source: "edits", filter: ["all", role("line"), st("modified")], paint: { "line-color": color, "line-width": 9, "line-opacity": 0.22 }, layout: { "line-join": "round", "line-cap": "round" } });
+  map.addLayer({ id: "edits-casing", type: "line", source: "edits", filter: ["all", role("line"), ["!", st("deleted")]], paint: { "line-color": "#ffffff", "line-width": 5, "line-opacity": 0.85 }, layout: { "line-join": "round", "line-cap": "round" } });
+  map.addLayer({ id: "edits-created", type: "line", source: "edits", filter: ["all", role("line"), st("created")], paint: { "line-color": color, "line-width": 3 }, layout: { "line-join": "round", "line-cap": "round" } });
+  map.addLayer({ id: "edits-modified", type: "line", source: "edits", filter: ["all", role("line"), st("modified")], paint: { "line-color": color, "line-width": 3, "line-dasharray": [2, 1.2] }, layout: { "line-join": "round" } });
+  map.addLayer({ id: "edits-deleted", type: "line", source: "edits", filter: ["all", role("line"), st("deleted")], paint: { "line-color": DELETED_COLOR, "line-width": 2.5, "line-opacity": 0.85, "line-dasharray": [1, 1.6] }, layout: { "line-join": "round" } });
+  map.addLayer({
+    id: "edits-points",
+    type: "circle",
+    source: "edits",
+    filter: role("point"),
+    paint: {
+      "circle-radius": radius(3.5, 7),
+      "circle-color": ["match", ["get", "s"], "created", color, "#ffffff"],
+      "circle-stroke-color": ["match", ["get", "s"], "created", "#ffffff", "deleted", DELETED_COLOR, color],
+      "circle-stroke-width": ["match", ["get", "s"], "created", 2, 2.5],
+    },
+  });
+  map.addLayer({ id: "edits-points-x", type: "symbol", source: "edits", filter: ["all", role("point"), st("deleted")], layout: { "icon-image": "xmark", "icon-size": radius(0.3, 0.5), "icon-allow-overlap": true, "icon-ignore-placement": true }, paint: { "icon-color": DELETED_COLOR } });
+
+  map.addLayer({ id: "drawings-casing", type: "line", source: "drawings", filter: ["==", ["geometry-type"], "LineString"], paint: { "line-color": "#ffffff", "line-width": ["+", ["get", "width"], 3], "line-opacity": 0.7 }, layout: { "line-join": "round", "line-cap": "round" } });
+  map.addLayer({ id: "drawings-line", type: "line", source: "drawings", filter: ["==", ["geometry-type"], "LineString"], paint: { "line-color": color, "line-width": ["get", "width"] }, layout: { "line-join": "round", "line-cap": "round" } });
+  map.addLayer({ id: "drawings-head", type: "symbol", source: "drawings", filter: ["==", ["geometry-type"], "Point"], layout: { "icon-image": "arrowhead", "icon-size": ["+", 0.45, ["*", ["get", "width"], 0.07]], "icon-rotate": ["get", "bearing"], "icon-rotation-alignment": "map", "icon-allow-overlap": true, "icon-ignore-placement": true }, paint: { "icon-color": color } });
+
+  map.addLayer({ id: "draft-line", type: "line", source: "draft", paint: { "line-color": color, "line-width": ["get", "width"], "line-opacity": 0.7 }, layout: { "line-join": "round", "line-cap": "round" } });
+
+  applyPadding();
+  renderEdits();
+  renderDrawings();
+  renderSelections();
+});
+
+function setData(source, data) {
+  const s = map.getSource(source);
+  if (s) s.setData(data);
+}
+
+// ------------------------------------------------------------------ edits
+
+const isClosed = (c) => c.length >= 4 && c[0][0] === c[c.length - 1][0] && c[0][1] === c[c.length - 1][1];
+const LINEAR = new Set(["highway", "barrier", "railway", "waterway", "power", "route"]);
+const isArea = (tags) => tags.area === "yes" || (tags.area !== "no" && !Object.keys(tags).some((k) => LINEAR.has(k)));
+
+function featuresFor(peerId, f) {
+  if (!f.g) return [];
+  const color = peerColor(peerId);
+  const props = { peer: peerId, k: f.k, s: f.s, color };
+  const out = [];
+  const g = f.g;
+  if (g.type === "Point") out.push({ type: "Feature", geometry: g, properties: { ...props, role: "point" } });
+  else if (g.type === "LineString") {
+    if (isClosed(g.coordinates) && isArea(f.tags || {})) {
+      out.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [g.coordinates] }, properties: { ...props, role: "fill" } });
+    }
+    out.push({ type: "Feature", geometry: g, properties: { ...props, role: "line" } });
+  } else if (g.type === "Polygon" || g.type === "MultiPolygon") {
+    out.push({ type: "Feature", geometry: g, properties: { ...props, role: "fill" } });
+    out.push({ type: "Feature", geometry: g, properties: { ...props, role: "line" } });
+  } else if (g.type === "MultiLineString") {
+    out.push({ type: "Feature", geometry: g, properties: { ...props, role: "line" } });
+  }
+  return out;
+}
+
+let editsQueued = false;
+function renderEdits() {
+  if (editsQueued) return;
+  editsQueued = true;
+  requestAnimationFrame(() => {
+    editsQueued = false;
+    const features = [];
+    // Deleted first so live edits draw on top.
+    const order = { deleted: 0, modified: 1, created: 2 };
+    for (const [peerId, set] of state.edits) {
+      for (const f of set.values()) for (const x of featuresFor(peerId, f)) features.push(x);
+    }
+    features.sort((a, b) => order[a.properties.s] - order[b.properties.s]);
+    setData("edits", { type: "FeatureCollection", features });
+    renderSelections();
+  });
+}
+
+function renderSelections() {
+  const features = [];
+  for (const [peerId, ids] of state.selections) {
+    if (!ids.length || !state.peers.get(peerId)?.online) continue;
+    const wanted = new Set(ids);
+    for (const set of state.edits.values()) {
+      for (const f of set.values()) {
+        if (wanted.has(f.k) && f.g) features.push({ type: "Feature", geometry: f.g, properties: { color: peerColor(peerId) } });
+      }
+    }
+  }
+  setData("selection", { type: "FeatureCollection", features });
+}
+
+function editCount(peerId) {
+  return state.edits.get(peerId)?.size || 0;
+}
+
+function coordsOf(g, out) {
+  if (!g) return out;
+  const walk = (c) => (typeof c[0] === "number" ? out.push(c) : c.forEach(walk));
+  walk(g.coordinates);
+  return out;
+}
+
+function editsBounds() {
+  const pts = [];
+  for (const set of state.edits.values()) for (const f of set.values()) coordsOf(f.g, pts);
+  if (!pts.length) return null;
+  let [w, s, e, n] = [180, 90, -180, -90];
+  for (const [x, y] of pts) {
+    w = Math.min(w, x);
+    s = Math.min(s, y);
+    e = Math.max(e, x);
+    n = Math.max(n, y);
+  }
+  return [w, s, e, n];
+}
+
+// ------------------------------------------------------------------ views & following
+
+function fitBbox(bbox, animate = true) {
+  const [w, s, e, n] = bbox;
+  map.fitBounds([[w, s], [e, n]], { duration: animate ? 700 : 0, maxZoom: 19 });
+}
+
+function initialFit() {
+  if (state.fitted) return;
+  const editors = [...state.peers.values()].filter((p) => p.editor && p.id !== state.self);
+  const withView = editors.find((p) => p.online && state.views.has(p.id)) || editors.find((p) => state.views.has(p.id));
+  if (withView) {
+    state.fitted = true;
+    fitBbox(state.views.get(withView.id).bbox, false);
+    return;
+  }
+  const b = editsBounds();
+  if (b) {
+    state.fitted = true;
+    fitBbox([b[0] - 0.001, b[1] - 0.001, b[2] + 0.001, b[3] + 0.001], false);
+  }
+}
+
+function follow(peerId) {
+  state.following = peerId;
+  const p = state.peers.get(peerId);
+  if (p) {
+    $("follow-banner").hidden = false;
+    $("follow-name").textContent = p.name;
+    $("follow-swatch").style.background = safeColor(p.color);
+    const v = state.views.get(peerId);
+    if (v) fitBbox(v.bbox);
+    else toast(`${p.name} hasn't shared a view yet`);
+  }
+  if (narrow()) setPanel(false);
+  renderPeople();
+}
+
+function unfollow() {
+  if (!state.following) return;
+  state.following = null;
+  $("follow-banner").hidden = true;
+  renderPeople();
+}
+
+$("unfollow").addEventListener("click", unfollow);
+map.on("movestart", (e) => {
+  // A move the user made (not one of ours) ends following.
+  if (e.originalEvent) {
+    unfollow();
+    state.fitted = true;
+  }
+});
+
+// ------------------------------------------------------------------ cursors
+
+const CURSOR_SVG = (color) =>
+  `<svg width="24" height="24" viewBox="0 0 24 24"><path d="M3 2 L3 19 L7.6 14.8 L10.7 21.6 L13.9 20.2 L10.9 13.5 L17.5 13.3 Z" fill="${safeColor(color)}" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>`;
+
+function cursorFor(peerId) {
+  let c = state.cursors.get(peerId);
+  if (c) return c;
+  const p = state.peers.get(peerId);
+  const elm = el("div", { class: `cursor${p && !p.editor ? " watcher" : ""}` });
+  elm.append(svg(CURSOR_SVG(peerColor(peerId))));
+  const label = el("span", { class: "cursor-label", text: peerName(peerId) });
+  label.style.background = safeColor(peerColor(peerId));
+  elm.append(label);
+  const marker = new maplibregl.Marker({ element: elm, anchor: "top-left", offset: [-3, -2] });
+  c = { target: null, cur: null, marker, el: elm, label, onMap: false };
+  state.cursors.set(peerId, c);
+  return c;
+}
+
+function setCursor(peerId, at) {
+  if (peerId === state.self) return;
+  const c = cursorFor(peerId);
+  c.target = at;
+  if (!at) {
+    if (c.onMap) c.marker.remove();
+    c.onMap = false;
+    c.cur = null;
+    return;
+  }
+  if (!c.cur) c.cur = at.slice();
+  if (!c.onMap) {
+    c.marker.setLngLat(c.cur).addTo(map);
+    c.onMap = true;
+  }
+  animateCursors();
+}
+
+function refreshCursor(peerId) {
+  const c = state.cursors.get(peerId);
+  if (!c) return;
+  const p = state.peers.get(peerId);
+  c.label.textContent = peerName(peerId);
+  if (p && !p.online) setCursor(peerId, null);
+}
+
+let animating = false;
+function animateCursors() {
+  if (animating) return;
+  animating = true;
+  const step = () => {
+    let moving = false;
+    for (const c of state.cursors.values()) {
+      if (!c.target || !c.cur) continue;
+      const dx = c.target[0] - c.cur[0];
+      const dy = c.target[1] - c.cur[1];
+      if (Math.abs(dx) + Math.abs(dy) < 1e-9) continue;
+      // Ease towards the target; snap when close (sub-pixel at any zoom we use).
+      if (Math.abs(dx) + Math.abs(dy) < 2e-7) c.cur = c.target.slice();
+      else c.cur = [c.cur[0] + dx * 0.3, c.cur[1] + dy * 0.3];
+      c.marker.setLngLat(c.cur);
+      moving = true;
+    }
+    if (moving) requestAnimationFrame(step);
+    else animating = false;
+  };
+  requestAnimationFrame(step);
+}
+
+// ------------------------------------------------------------------ drawings
+
+const PIN_SVG = (color) =>
+  `<svg viewBox="0 0 24 24"><path d="M12 1.5a7.5 7.5 0 0 0-7.5 7.5c0 5.4 7.5 13.5 7.5 13.5S19.5 14.4 19.5 9A7.5 7.5 0 0 0 12 1.5z" fill="${safeColor(color)}" stroke="#fff" stroke-width="1.5"/><circle cx="12" cy="9" r="2.8" fill="#fff"/></svg>`;
+
+const pinMarkers = new Map(); // drawing id -> Marker
+
+function mercatorBearing(a, b) {
+  const p = maplibregl.MercatorCoordinate.fromLngLat(a);
+  const q = maplibregl.MercatorCoordinate.fromLngLat(b);
+  return (Math.atan2(q.x - p.x, -(q.y - p.y)) * 180) / Math.PI;
+}
+
+function renderDrawings() {
+  const features = [];
+  const seenPins = new Set();
+  for (const d of state.drawings.values()) {
+    const color = safeColor(d.color);
+    if (d.kind === "stroke" || d.kind === "arrow") {
+      features.push({ type: "Feature", geometry: { type: "LineString", coordinates: d.coords }, properties: { color, width: d.width } });
+      if (d.kind === "arrow") {
+        const [a, b] = d.coords;
+        features.push({ type: "Feature", geometry: { type: "Point", coordinates: b }, properties: { color, width: d.width, bearing: mercatorBearing(a, b) } });
+      }
+    } else if (d.kind === "pin") {
+      seenPins.add(d.id);
+      let m = pinMarkers.get(d.id);
+      const key = `${color}|${d.label || ""}|${d.coords[0].join(",")}`;
+      if (m && m._key === key) continue;
+      if (m) m.remove();
+      const elm = el("div", { class: "draw-pin" });
+      if (d.label) elm.append(el("div", { class: "draw-pin-label", text: d.label }));
+      elm.append(svg(PIN_SVG(color)));
+      elm.title = `${d.label || "Pin"} — ${peerName(d.from)}`;
+      m = new maplibregl.Marker({ element: elm, anchor: "bottom" }).setLngLat(d.coords[0]).addTo(map);
+      m._key = key;
+      pinMarkers.set(d.id, m);
+    }
+  }
+  for (const [id, m] of pinMarkers) {
+    if (!seenPins.has(id)) {
+      m.remove();
+      pinMarkers.delete(id);
+    }
+  }
+  setData("drawings", { type: "FeatureCollection", features });
+}
+
+function addDrawing(d) {
+  state.drawings.set(d.id, d);
+  renderDrawings();
+}
+
+function nextDrawingId() {
+  state.drawCounter += 1;
+  return `d-${state.self}-${state.drawCounter}`;
+}
+
+function drawColor() {
+  return $("draw-color").value || peerColor(state.self);
+}
+
+// ------------------------------------------------------------------ people
+
+function clientLabel(p) {
+  if (p.client === "web") return "watching in a browser";
+  return p.client.replace("/", " ");
+}
+
+function renderPeople() {
+  const list = $("people");
+  list.replaceChildren();
+  const peers = [...state.peers.values()].sort((a, b) => (b.online - a.online) || (b.editor - a.editor) || (a.id === state.self ? -1 : 0));
+  $("people-count").textContent = `${peers.filter((p) => p.online).length} online`;
+  for (const p of peers) {
+    const avatar = el("span", { class: "avatar", text: (p.name.trim()[0] || "?").toUpperCase() });
+    avatar.style.background = safeColor(p.color);
+    const name = el("div", { class: "person-name" }, el("span", { class: "nm", text: p.name }));
+    if (p.host) name.append(el("span", { class: "tag tag-host", text: "Host" }));
+    if (p.id === state.self) name.append(el("span", { class: "tag tag-you", text: "You" }));
+    const bits = [clientLabel(p)];
+    if (p.osmUser && p.osmUser.name !== p.name) bits.push(`OSM: ${p.osmUser.name}`);
+    const n = editCount(p.id);
+    if (p.editor) bits.push(`${n} ${n === 1 ? "edit" : "edits"}`);
+    if (!p.online) bits.push("offline");
+    const meta = el("div", { class: "person-meta", text: bits.join(" · ") });
+    const row = el("li", { class: `person ${p.online ? "online" : "offline"}` }, avatar, el("div", { class: "person-main" }, name, meta));
+    if (p.id !== state.self) {
+      const following = state.following === p.id;
+      const btn = el("button", {
+        class: "btn btn-small follow-btn",
+        type: "button",
+        "aria-pressed": String(following),
+        title: following ? "Stop following" : `Keep the map on ${p.name}'s view`,
+        text: following ? "Following" : "Follow",
+        onclick: () => (following ? unfollow() : follow(p.id)),
+      });
+      if (!state.views.has(p.id) && !following) btn.disabled = true, (btn.title = `${p.name} hasn't shared a view yet`);
+      row.append(btn);
+    }
+    list.append(row);
+  }
+  const mine = me();
+  if (mine) {
+    $("me-name").textContent = mine.name;
+    $("me-swatch").style.background = safeColor(mine.color);
+    $("clear-all").hidden = !mine.host;
+  }
+}
+
+// ------------------------------------------------------------------ chat
+
+const chatPins = new Map(); // message id -> Marker
+
+function fmtTime(ts) {
+  return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+const SMALL_PIN = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a7 7 0 0 0-7 7c0 5 7 13 7 13s7-8 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z" fill="currentColor"/></svg>`;
+
+function messageNode(m) {
+  const color = safeColor(peerColor(m.from));
+  if (m.kind === "uploaded") {
+    const sw = el("span", { class: "swatch" });
+    sw.style.background = color;
+    return el("li", { class: "msg system", "data-id": m.id }, sw, el("span", { text: `${peerName(m.from)}: ${m.text}` }), el("span", { class: "msg-time", text: fmtTime(m.ts) }));
+  }
+  const author = el("span", { class: "msg-author", text: peerName(m.from) });
+  author.style.color = color;
+  const head = el("div", { class: "msg-head" }, author, el("span", { class: "msg-time", text: fmtTime(m.ts) }));
+  if (m.at) {
+    const pin = el("span", { class: "msg-pin", title: "Show on the map" });
+    pin.append(svg(SMALL_PIN), document.createTextNode("on map"));
+    head.append(pin);
+  }
+  const li = el("li", { class: `msg${m.at ? " pinned" : ""}`, "data-id": m.id }, head, el("div", { class: "msg-text", text: m.text }));
+  if (m.at) li.addEventListener("click", () => flyToChat(m));
+  return li;
+}
+
+function renderChat() {
+  const list = $("messages");
+  list.replaceChildren();
+  if (!state.chat.length) list.append(el("li", { class: "empty", text: "No messages yet. Say hello!" }));
+  for (const m of state.chat) list.append(messageNode(m));
+  list.scrollTop = list.scrollHeight;
+  renderChatPins();
+}
+
+function appendChat(m) {
+  state.chat.push(m);
+  if (state.chat.length > 500) state.chat.splice(0, state.chat.length - 500);
+  const list = $("messages");
+  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+  list.querySelector(".empty")?.remove();
+  list.append(messageNode(m));
+  while (list.children.length > 500) list.firstChild.remove();
+  if (atBottom || m.from === state.self) list.scrollTop = list.scrollHeight;
+  if (m.at || m.kind === "uploaded") renderChatPins();
+  if (narrow() && !document.body.classList.contains("panel-open") && m.from !== state.self) {
+    state.unread += 1;
+    $("unread").textContent = String(state.unread);
+    $("unread").hidden = false;
+  }
+}
+
+function renderChatPins() {
+  const pinned = state.chat.filter((m) => m.at).slice(-MAX_PINNED_CHAT);
+  const keep = new Set(pinned.map((m) => m.id));
+  for (const [id, mk] of chatPins) {
+    if (!keep.has(id)) {
+      mk.remove();
+      chatPins.delete(id);
+    }
+  }
+  for (const m of pinned) {
+    if (chatPins.has(m.id)) continue;
+    const color = safeColor(peerColor(m.from));
+    const bubble = el("div", { class: "chat-pin-bubble" }, el("b", { text: peerName(m.from) }), el("div", { class: "txt", text: m.text }));
+    bubble.style.borderLeftColor = color;
+    bubble.querySelector("b").style.color = color;
+    const stem = el("div", { class: "chat-pin-stem" });
+    stem.style.background = color;
+    const dot = el("div", { class: "chat-pin-dot" });
+    dot.style.background = color;
+    const elm = el("div", { class: "chat-pin", title: `${peerName(m.from)}: ${m.text}` }, bubble, stem, dot);
+    elm.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const li = $("messages").querySelector(`[data-id="${CSS.escape(m.id)}"]`);
+      if (li) {
+        if (narrow()) setPanel(true);
+        li.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+    });
+    chatPins.set(m.id, new maplibregl.Marker({ element: elm, anchor: "bottom" }).setLngLat(m.at).addTo(map));
+  }
+}
+
+function flyToChat(m) {
+  unfollow();
+  state.fitted = true;
+  map.flyTo({ center: m.at, zoom: Math.max(map.getZoom(), 17), duration: 900 });
+  const mk = chatPins.get(m.id);
+  if (mk) {
+    const e = mk.getElement();
+    e.classList.remove("flash");
+    void e.offsetWidth;
+    e.classList.add("flash");
+  }
+  if (narrow()) setPanel(false);
+}
+
+let pendingPinMarker = null;
+function setPinChat(on) {
+  state.pinChat = on;
+  $("pin-toggle").setAttribute("aria-pressed", String(on));
+  $("pin-hint").hidden = !on;
+  if (!on) {
+    state.pendingChatAt = null;
+    pendingPinMarker?.remove();
+    pendingPinMarker = null;
+  }
+}
+
+$("pin-toggle").addEventListener("click", () => {
+  setPinChat(!state.pinChat);
+  $("chat-input").focus();
+});
+
+$("chat-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const input = $("chat-input");
+  const text = input.value.trim();
+  if (!text) return;
+  let at = null;
+  if (state.pinChat) {
+    const c = state.pendingChatAt || map.getCenter().wrap().toArray();
+    at = [Number(c[0].toFixed(7)), Number(c[1].toFixed(7))];
+  }
+  if (send({ t: "chat", text, at })) {
+    input.value = "";
+    setPinChat(false);
+  }
+});
+
+// ------------------------------------------------------------------ panel (mobile)
+
+function setPanel(open) {
+  document.body.classList.toggle("panel-open", open);
+  $("toggle-panel").setAttribute("aria-expanded", String(open));
+  if (open) {
+    state.unread = 0;
+    $("unread").hidden = true;
+    const list = $("messages");
+    list.scrollTop = list.scrollHeight;
+  }
+}
+$("toggle-panel").addEventListener("click", () => setPanel(!document.body.classList.contains("panel-open")));
+
+// ------------------------------------------------------------------ socket
+
+function send(msg) {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !state.self) {
+    toast("Not connected — try again in a moment");
+    return false;
+  }
+  ws.send(JSON.stringify(msg));
+  return true;
+}
+
+function wsUrl() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${location.host}/api/sessions/${SESSION_ID}/ws`;
+}
+
+function connect() {
+  clearTimeout(reconnectTimer);
+  if (state.ended) return;
+  setConn("connecting", everWelcomed ? "Reconnecting…" : "Connecting…");
+  const sock = new WebSocket(wsUrl());
+  ws = sock;
+  sock.addEventListener("open", () => {
+    sock.send(JSON.stringify({ t: "hello", name: localStorage.getItem(NAME_KEY) || "Guest", client: "web", key: sessionKey(), editor: false }));
+  });
+  sock.addEventListener("message", (e) => {
+    if (e.data === "pong") return;
+    let m;
+    try {
+      m = JSON.parse(e.data);
+    } catch {
+      return;
+    }
+    try {
+      handle(m);
+    } catch (err) {
+      console.error("failed to handle", m, err);
+    }
+  });
+  sock.addEventListener("close", (e) => {
+    if (ws !== sock) return;
+    clearInterval(keepAliveTimer);
+    if (e.code === 4001 || state.ended) return ended();
+    if (e.code === 4000) {
+      setConn("offline", "Refused");
+      toast(`The server refused to join: ${e.reason || "bad hello"}`, 6000);
+    }
+    scheduleReconnect();
+  });
+}
+
+async function scheduleReconnect() {
+  setConn("offline", "Offline");
+  // Find out whether the session still exists before hammering the socket.
+  try {
+    const r = await fetch(`/api/sessions/${SESSION_ID}`, { cache: "no-store" });
+    if (r.status === 404) return notFound();
+    if (r.ok && (await r.json()).ended) return ended();
+  } catch {
+    // network down: keep trying
+  }
+  const wait = Math.min(backoff, 30000) * (0.75 + Math.random() * 0.5);
+  backoff = Math.min(backoff * 2, 30000);
+  setConn("offline", `Offline — retrying in ${Math.round(wait / 1000)}s`);
+  reconnectTimer = setTimeout(connect, wait);
+}
+
+function ended() {
+  state.ended = true;
+  setConn("offline", "Ended");
+  showOverlay("This session has ended", "The host ended the live session. Thanks for watching!");
+  try {
+    ws?.close();
+  } catch {}
+}
+
+function notFound() {
+  state.ended = true;
+  setConn("offline", "Not found");
+  showOverlay("Session not found", "This live session doesn't exist, or it has ended. Check the link with the mapper who shared it.");
+}
+
+function resetMarkers() {
+  for (const c of state.cursors.values()) c.marker.remove();
+  state.cursors.clear();
+  for (const m of pinMarkers.values()) m.remove();
+  pinMarkers.clear();
+  for (const m of chatPins.values()) m.remove();
+  chatPins.clear();
+}
+
+function handle(m) {
+  switch (m.t) {
+    case "welcome": {
+      everWelcomed = true;
+      backoff = 1000;
+      setConn("connected", "Live");
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = setInterval(() => ws?.readyState === WebSocket.OPEN && ws.send("ping"), 25000);
+      resetMarkers();
+      state.self = m.self;
+      state.session = m.session;
+      state.peers = new Map(m.peers.map((p) => [p.id, p]));
+      state.edits = new Map(Object.entries(m.edits || {}).map(([p, fs]) => [p, new Map(fs.map((f) => [f.k, f]))]));
+      state.drawings = new Map((m.drawings || []).map((d) => [d.id, d]));
+      state.chat = m.chat || [];
+      state.views = new Map(Object.entries(m.views || {}));
+      state.selections = new Map(Object.entries(m.selections || {}));
+      for (const d of state.drawings.values()) {
+        const mm = d.id.match(/^d-(p\d+)-(\d+)$/);
+        if (mm && mm[1] === state.self) state.drawCounter = Math.max(state.drawCounter, Number(mm[2]));
+      }
+      if (!state.colorChosen) $("draw-color").value = peerColor(state.self);
+      const title = m.session.title || "Live mapping session";
+      $("title").textContent = title;
+      document.title = `${title} · live`;
+      const host = [...state.peers.values()].find((p) => p.host);
+      $("subtitle").textContent = host ? `${host.name} is mapping live` : "Watching edits as they happen";
+      for (const [p, at] of Object.entries(m.cursors || {})) setCursor(p, at);
+      renderPeople();
+      renderEdits();
+      renderDrawings();
+      renderChat();
+      if (map.loaded()) initialFit();
+      else map.once("load", initialFit);
+      sendView();
+      break;
+    }
+    case "peer": {
+      const prev = state.peers.get(m.peer.id);
+      state.peers.set(m.peer.id, m.peer);
+      refreshCursor(m.peer.id);
+      if (!m.peer.online && state.following === m.peer.id) toast(`${m.peer.name} went offline`);
+      if (!prev && m.peer.id !== state.self) toast(`${m.peer.name} joined`);
+      renderPeople();
+      if (!prev || prev.color !== m.peer.color) renderEdits();
+      renderSelections();
+      break;
+    }
+    case "cursor":
+      setCursor(m.from, m.at);
+      break;
+    case "view":
+      state.views.set(m.from, m.view);
+      if (state.following === m.from) fitBbox(m.view.bbox);
+      else if (!state.fitted && state.peers.get(m.from)?.editor) initialFit();
+      renderPeople(); // enables their Follow button
+      break;
+    case "select":
+      state.selections.set(m.from, m.ids);
+      renderSelections();
+      break;
+    case "edits.reset":
+      state.edits.set(m.from, new Map(m.features.map((f) => [f.k, f])));
+      renderEdits();
+      renderPeople();
+      if (!state.fitted) initialFit();
+      break;
+    case "edits.patch": {
+      let set = state.edits.get(m.from);
+      if (!set) state.edits.set(m.from, (set = new Map()));
+      for (const k of m.del || []) set.delete(k);
+      for (const f of m.put || []) set.set(f.k, f);
+      renderEdits();
+      renderPeople();
+      if (!state.fitted) initialFit();
+      break;
+    }
+    case "uploaded":
+      break; // the server follows it with a chat message
+    case "chat":
+      appendChat(m.msg);
+      break;
+    case "draw.add":
+      addDrawing(m.drawing);
+      break;
+    case "draw.remove":
+      state.drawings.delete(m.id);
+      renderDrawings();
+      break;
+    case "draw.clear":
+      for (const [id, d] of state.drawings) if (!m.mine || d.from === m.from) state.drawings.delete(id);
+      renderDrawings();
+      break;
+    case "error":
+      toast(m.message || "The server refused that");
+      break;
+    case "session.end":
+      ended();
+      break;
+  }
+}
+
+// ------------------------------------------------------------------ sending presence
+
+let lastCursor = 0;
+let cursorTimer = null;
+let pendingCursor;
+function sendCursor(at) {
+  pendingCursor = at;
+  const now = performance.now();
+  const flush = () => {
+    lastCursor = performance.now();
+    cursorTimer = null;
+    if (ws?.readyState === WebSocket.OPEN && state.self) ws.send(JSON.stringify({ t: "cursor", at: pendingCursor }));
+  };
+  if (now - lastCursor >= CURSOR_MS) flush();
+  else if (!cursorTimer) cursorTimer = setTimeout(flush, CURSOR_MS - (now - lastCursor));
+}
+
+const round = (n) => Number(n.toFixed(7));
+map.on("mousemove", (e) => {
+  const ll = e.lngLat.wrap();
+  sendCursor([round(ll.lng), round(ll.lat)]);
+});
+map.getCanvasContainer().addEventListener("mouseleave", () => sendCursor(null));
+
+let viewTimer = null;
+function sendView() {
+  clearTimeout(viewTimer);
+  viewTimer = setTimeout(() => {
+    if (!(ws?.readyState === WebSocket.OPEN && state.self)) return;
+    const b = map.getBounds();
+    const clampLat = (v) => Math.max(-90, Math.min(90, v));
+    const bbox = [round(Math.max(-540, b.getWest())), round(clampLat(b.getSouth())), round(Math.min(540, b.getEast())), round(clampLat(b.getNorth()))];
+    ws.send(JSON.stringify({ t: "view", view: { bbox, zoom: Math.round(map.getZoom() * 100) / 100 } }));
+  }, VIEW_MS);
+}
+map.on("moveend", sendView);
+
+// ------------------------------------------------------------------ tools
+
+function setTool(tool) {
+  state.tool = tool;
+  for (const b of document.querySelectorAll(".tool[data-tool]")) b.classList.toggle("active", b.dataset.tool === tool);
+  const drawing = tool !== "none";
+  document.body.classList.toggle("drawing", drawing);
+  // Panning is off only while a draw tool is active.
+  if (drawing) {
+    map.dragPan.disable();
+    map.boxZoom.disable();
+    map.doubleClickZoom.disable();
+  } else {
+    map.dragPan.enable();
+    map.boxZoom.enable();
+    map.doubleClickZoom.enable();
+  }
+  hidePinForm();
+}
+
+for (const b of document.querySelectorAll(".tool[data-tool]")) b.addEventListener("click", () => setTool(b.dataset.tool));
+$("draw-color").addEventListener("input", () => (state.colorChosen = true));
+
+$("undo").addEventListener("click", undo);
+function undo() {
+  const mine = [...state.drawings.values()].filter((d) => d.from === state.self);
+  const last = mine[mine.length - 1];
+  if (!last) return toast("Nothing of yours to undo");
+  send({ t: "draw.remove", id: last.id });
+}
+
+$("clear-mine").addEventListener("click", () => {
+  const n = [...state.drawings.values()].filter((d) => d.from === state.self).length;
+  if (!n) return toast("You haven't drawn anything");
+  if (confirm(`Remove your ${n} drawing${n === 1 ? "" : "s"}?`)) send({ t: "draw.clear", mine: true });
+});
+$("clear-all").addEventListener("click", () => {
+  if (confirm("Remove everyone's drawings?")) send({ t: "draw.clear", mine: false });
+});
+
+// Ramer–Douglas–Peucker in screen pixels.
+function simplify(pts, tol) {
+  if (pts.length < 3) return pts;
+  const keep = new Uint8Array(pts.length);
+  keep[0] = keep[pts.length - 1] = 1;
+  const stack = [[0, pts.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    const [ax, ay] = pts[a];
+    const [bx, by] = pts[b];
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy || 1;
+    let best = -1;
+    let bestD = tol * tol;
+    for (let i = a + 1; i < b; i++) {
+      const t = Math.max(0, Math.min(1, ((pts[i][0] - ax) * dx + (pts[i][1] - ay) * dy) / len2));
+      const ex = ax + t * dx - pts[i][0];
+      const ey = ay + t * dy - pts[i][1];
+      const d = ex * ex + ey * ey;
+      if (d > bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    if (best > 0) {
+      keep[best] = 1;
+      stack.push([a, best], [best, b]);
+    }
+  }
+  return pts.filter((_, i) => keep[i]);
+}
+
+const toLngLat = ([x, y]) => {
+  const ll = map.unproject([x, y]);
+  return [round(ll.lng), round(Math.max(-85, Math.min(85, ll.lat)))];
+};
+
+let stroke = null; // { pts: [[x,y]], start }
+const container = map.getCanvasContainer();
+
+function localPoint(e) {
+  const r = container.getBoundingClientRect();
+  return [e.clientX - r.left, e.clientY - r.top];
+}
+
+function draftUpdate(pts) {
+  const coords = pts.map(toLngLat);
+  setData("draft", coords.length >= 2 ? { type: "FeatureCollection", features: [{ type: "Feature", geometry: { type: "LineString", coordinates: coords }, properties: { color: drawColor(), width: 4 } }] } : empty());
+}
+
+container.addEventListener("pointerdown", (e) => {
+  if (state.tool === "none" || e.button !== 0 || !state.self) return;
+  e.preventDefault();
+  container.setPointerCapture(e.pointerId);
+  const p = localPoint(e);
+  stroke = { pts: [p], start: p, id: e.pointerId };
+});
+
+container.addEventListener("pointermove", (e) => {
+  if (!stroke || e.pointerId !== stroke.id) return;
+  const p = localPoint(e);
+  if (state.tool === "pen") {
+    const last = stroke.pts[stroke.pts.length - 1];
+    if (Math.hypot(p[0] - last[0], p[1] - last[1]) >= 2) stroke.pts.push(p);
+    draftUpdate(stroke.pts);
+  } else if (state.tool === "arrow") {
+    stroke.pts = [stroke.start, p];
+    draftUpdate(stroke.pts);
+  }
+  // Watchers see where you are pointing while you draw, too.
+  const ll = toLngLat(p);
+  sendCursor(ll);
+});
+
+function finishStroke(e) {
+  if (!stroke || e.pointerId !== stroke.id) return;
+  const s = stroke;
+  stroke = null;
+  setData("draft", empty());
+  const end = localPoint(e);
+  const color = drawColor();
+  if (state.tool === "pen") {
+    let pts = simplify(s.pts, 1.2);
+    let tol = 1.2;
+    while (pts.length > 2000) pts = simplify(s.pts, (tol *= 1.6));
+    if (pts.length < 2) return;
+    const d = { id: nextDrawingId(), kind: "stroke", coords: pts.map(toLngLat), color, width: 4, label: null };
+    if (send({ t: "draw.add", drawing: d })) addDrawing({ ...d, from: state.self });
+  } else if (state.tool === "arrow") {
+    if (Math.hypot(end[0] - s.start[0], end[1] - s.start[1]) < 12) return;
+    const d = { id: nextDrawingId(), kind: "arrow", coords: [toLngLat(s.start), toLngLat(end)], color, width: 4, label: null };
+    if (send({ t: "draw.add", drawing: d })) addDrawing({ ...d, from: state.self });
+  } else if (state.tool === "pin") {
+    showPinForm(end);
+  }
+}
+container.addEventListener("pointerup", finishStroke);
+container.addEventListener("pointercancel", (e) => {
+  if (stroke && e.pointerId === stroke.id) {
+    stroke = null;
+    setData("draft", empty());
+  }
+});
+
+let pinAt = null;
+function showPinForm(pt) {
+  pinAt = toLngLat(pt);
+  const f = $("pin-form");
+  f.hidden = false;
+  const w = f.offsetWidth;
+  const r = container.getBoundingClientRect();
+  f.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.left + pt[0] - w / 2))}px`;
+  f.style.top = `${Math.max(70, r.top + pt[1] + 12)}px`;
+  $("pin-label").value = "";
+  $("pin-label").focus();
+}
+function hidePinForm() {
+  $("pin-form").hidden = true;
+  pinAt = null;
+}
+$("pin-cancel").addEventListener("click", hidePinForm);
+$("pin-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (!pinAt) return;
+  const label = $("pin-label").value.trim().slice(0, 200) || null;
+  const d = { id: nextDrawingId(), kind: "pin", coords: [pinAt], color: drawColor(), width: 3, label };
+  if (send({ t: "draw.add", drawing: d })) addDrawing({ ...d, from: state.self });
+  hidePinForm();
+});
+
+// Click on the map with no tool: choose a chat pin spot, or inspect an edit.
+map.on("click", (e) => {
+  if (state.tool !== "none") return;
+  if (narrow() && document.body.classList.contains("panel-open") && !state.pinChat) return setPanel(false);
+  if (state.pinChat) {
+    const ll = e.lngLat.wrap();
+    state.pendingChatAt = [ll.lng, ll.lat];
+    pendingPinMarker?.remove();
+    pendingPinMarker = new maplibregl.Marker({ element: el("div", { class: "pending-pin" }) }).setLngLat(ll).addTo(map);
+    $("pin-hint").textContent = "Pinned where you clicked. Type your message and send.";
+    $("chat-input").focus();
+    return;
+  }
+  const layers = ["edits-points", "edits-created", "edits-modified", "edits-deleted", "edits-fill", "edits-deleted-fill"].filter((l) => map.getLayer(l));
+  const hits = map.queryRenderedFeatures([[e.point.x - 4, e.point.y - 4], [e.point.x + 4, e.point.y + 4]], { layers });
+  if (!hits.length) return;
+  const { peer, k } = hits[0].properties;
+  const f = state.edits.get(peer)?.get(k);
+  if (f) featurePopup(peer, f, e.lngLat);
+});
+
+for (const l of ["edits-points", "edits-created", "edits-modified", "edits-deleted", "edits-fill"]) {
+  map.on("mouseenter", l, () => state.tool === "none" && (map.getCanvas().style.cursor = "pointer"));
+  map.on("mouseleave", l, () => (map.getCanvas().style.cursor = ""));
+}
+
+const TYPES = { n: "node", w: "way", r: "relation" };
+function featurePopup(peer, f, lngLat) {
+  const root = el("div", { class: "feat-popup" });
+  const title = el("h3");
+  const sw = el("span", { class: "swatch" });
+  sw.style.background = safeColor(peerColor(peer));
+  const id = f.k.slice(1);
+  const type = TYPES[f.k[0]];
+  title.append(sw, el("span", { text: `${type} ${id.startsWith("-") ? "(new)" : id}` }), el("span", { class: `state state-${f.s}`, text: f.s }));
+  root.append(title, el("div", { class: "person-meta", text: `by ${peerName(peer)}` }));
+  const tags = Object.entries(f.tags || {});
+  if (tags.length) {
+    const table = el("table");
+    for (const [k, v] of tags.slice(0, 40)) table.append(el("tr", {}, el("td", { text: k }), el("td", { text: v })));
+    root.append(table);
+  }
+  if (!id.startsWith("-")) {
+    root.append(el("a", { href: `https://www.openstreetmap.org/${type}/${id}`, target: "_blank", rel: "noopener", text: "View on openstreetmap.org" }));
+  }
+  new maplibregl.Popup({ maxWidth: "320px" }).setLngLat(lngLat).setDOMContent(root).addTo(map);
+}
+
+// ------------------------------------------------------------------ keyboard
+
+document.addEventListener("keydown", (e) => {
+  const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName);
+  if (e.key === "Escape") {
+    if (!$("pin-form").hidden) hidePinForm();
+    else if (state.pinChat) setPinChat(false);
+    else setTool("none");
+    return;
+  }
+  if (typing || e.altKey) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+    e.preventDefault();
+    undo();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey) return;
+  const tools = { p: "pen", a: "arrow", n: "pin", m: "none", v: "none" };
+  const t = tools[e.key.toLowerCase()];
+  if (t) setTool(state.tool === t ? "none" : t);
+});
+
+// ------------------------------------------------------------------ name, link, start
+
+$("copy-link").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(`${location.origin}/s/${SESSION_ID}`);
+    toast("Link copied");
+  } catch {
+    toast(`${location.origin}/s/${SESSION_ID}`, 6000);
+  }
+});
+
+function askName(initial) {
+  return new Promise((resolve) => {
+    const d = $("name-dialog");
+    const input = $("name-input");
+    input.value = initial || "";
+    const done = () => {
+      const name = input.value.trim().slice(0, 40);
+      if (!name) {
+        d.showModal();
+        return;
+      }
+      d.removeEventListener("close", done);
+      resolve(name);
+    };
+    d.addEventListener("close", done);
+    d.addEventListener("cancel", (e) => initial || e.preventDefault(), { once: true });
+    d.showModal();
+    input.focus();
+  });
+}
+
+$("me").addEventListener("click", async () => {
+  const name = await askName(localStorage.getItem(NAME_KEY));
+  if (name && name !== localStorage.getItem(NAME_KEY)) {
+    localStorage.setItem(NAME_KEY, name);
+    send({ t: "rename", name });
+  }
+});
+
+async function start() {
+  if (!SESSION_ID) {
+    setConn("offline", "No session");
+    showOverlay("No live session here", "Open the link a mapper shared with you — it looks like /s/ followed by 16 letters and numbers.");
+    return;
+  }
+  try {
+    const r = await fetch(`/api/sessions/${SESSION_ID}`, { cache: "no-store" });
+    if (r.status === 404) return notFound();
+    if (r.ok) {
+      const info = await r.json();
+      if (info.ended) return ended();
+      if (info.title) $("title").textContent = info.title;
+    }
+  } catch {
+    // try the socket anyway
+  }
+  if (!localStorage.getItem(NAME_KEY)) localStorage.setItem(NAME_KEY, await askName(""));
+  connect();
+}
+
+start();

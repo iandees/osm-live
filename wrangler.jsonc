@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "osm-live",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "routes": [{ "pattern": "live.mapki.com", "custom_domain": true }],
+  "observability": { "enabled": true },
+  // The viewer is static; /s/<id> falls through to index.html.
+  // Only /api/* runs the Worker.
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "SESSIONS", "class_name": "LiveSession" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LiveSession"] }]
+}

@@ -1,0 +1,21 @@
+{
+  "name": "osm-live",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run",
+    "typecheck": "wrangler types >/dev/null && tsc --noEmit && tsc --noEmit -p test",
+    "types": "wrangler types"
+  },
+  "dependencies": {
+    "hono": "^4"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "typescript": "^5",
+    "vitest": "^5.0.0",
+    "wrangler": "^4"
+  }
+}

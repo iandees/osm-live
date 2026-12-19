@@ -1,0 +1,53 @@
+# osm-live
+
+Cloudflare Worker for osm-gpui **live sessions**: other people can watch a
+mapper's pointer, unuploaded edits, chat and sketches in real time. The wire
+protocol is in [`docs/live-sessions.md`](../../docs/live-sessions.md).
+
+- `src/index.ts`: Hono app, the HTTP API under `/api/*`.
+- `src/session.ts`: `LiveSession`, one Durable Object per session
+  (`getByName(sessionId)`), WebSocket Hibernation API, SQLite storage.
+- `src/protocol.ts`: wire types, limits, and validation of every frame.
+- `public/`: the web viewer (`index.html`, `app.js`, `app.css`, MapLibre GL
+  from unpkg), served as static assets. `/s/<id>` falls through to
+  `index.html` (`not_found_handling: "single-page-application"`); only
+  `/api/*` runs the Worker (`run_worker_first`).
+
+## Storage
+
+Per session, in the Durable Object's SQLite: `meta` (id, title, createdAt,
+SHA-256 of the host token), `peers` (SHA-256 of each client's key → public id
+`p1`, `p2`…, name, colour, client, editor, host, osmUser), `edits` (one row
+per peer and element key), `drawings`, and `chat` (latest 500; the latest 200
+go in `welcome`). Cursors and views live in each socket's attachment, so they
+survive hibernation; selections are in memory only.
+
+A DO alarm deletes everything 24 hours after the last socket goes away. Ending
+a session (`DELETE`) deletes everything at once but keeps a tombstone (id,
+title, `ended`) so `GET` answers `ended: true` instead of 404 until the alarm
+removes it a day later.
+
+## Develop
+
+    npm install
+    npm test            # vitest in workerd (@cloudflare/vitest-plugin)
+    npm run typecheck
+    npx wrangler dev    # http://localhost:8787
+
+Then start a session and open the viewer:
+
+    curl -s -X POST localhost:8787/api/sessions -d '{"title":"test"}'
+    open http://localhost:8787/s/<id>
+
+`npm run typecheck` regenerates `worker-configuration.d.ts` (git-ignored)
+with `wrangler types` first.
+
+## Deploy
+
+    npx wrangler deploy
+
+No secrets or other resources are needed. The Worker is served at its
+`workers.dev` URL until a custom domain is added to `wrangler.jsonc`
+(`"routes": [{ "pattern": "live.example.org", "custom_domain": true }]`).
+`viewUrl` and `wsUrl` are built from the request's origin, so they follow
+whatever host the client used.

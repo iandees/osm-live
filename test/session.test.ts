@@ -1,0 +1,439 @@
+import { env, exports } from "cloudflare:workers";
+import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+
+const ORIGIN = "https://live.example";
+const fetchApi = (path: string, init?: RequestInit) => exports.default.fetch(`${ORIGIN}${path}`, init);
+
+interface Created {
+  id: string;
+  hostToken: string;
+  viewUrl: string;
+  wsUrl: string;
+}
+
+async function createSession(title?: string): Promise<Created> {
+  const res = await fetchApi("/api/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(title === undefined ? {} : { title }),
+  });
+  expect(res.status).toBe(201);
+  return res.json();
+}
+
+type Msg = Record<string, any>;
+
+/** A test socket that buffers incoming frames and lets tests await a given type. */
+class Client {
+  private buf: Msg[] = [];
+  private waiters: { pred: (m: Msg) => boolean; resolve: (m: Msg) => void }[] = [];
+  closed: Promise<{ code: number; reason: string }>;
+
+  constructor(public ws: WebSocket) {
+    ws.addEventListener("message", (e) => {
+      const m = e.data === "pong" ? { t: "__pong" } : JSON.parse(e.data as string);
+      const i = this.waiters.findIndex((w) => w.pred(m));
+      if (i >= 0) this.waiters.splice(i, 1)[0].resolve(m);
+      else this.buf.push(m);
+    });
+    this.closed = new Promise((resolve) =>
+      ws.addEventListener("close", (e) => resolve({ code: e.code, reason: e.reason })),
+    );
+  }
+
+  send(m: Msg | string) {
+    this.ws.send(typeof m === "string" ? m : JSON.stringify(m));
+  }
+
+  next(t: string, pred: (m: Msg) => boolean = () => true, ms = 2000): Promise<Msg> {
+    const p = (m: Msg) => m.t === t && pred(m);
+    const i = this.buf.findIndex(p);
+    if (i >= 0) return Promise.resolve(this.buf.splice(i, 1)[0]);
+    return new Promise((resolve, reject) => {
+      const w = { pred: p, resolve };
+      this.waiters.push(w);
+      setTimeout(() => {
+        const j = this.waiters.indexOf(w);
+        if (j >= 0) {
+          this.waiters.splice(j, 1);
+          reject(new Error(`timed out waiting for ${t}`));
+        }
+      }, ms);
+    });
+  }
+
+  /** True if nothing of type t arrives within ms. */
+  async none(t: string, ms = 150): Promise<boolean> {
+    try {
+      await this.next(t, () => true, ms);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  close() {
+    this.ws.close(1000, "done");
+  }
+}
+
+async function connect(id: string): Promise<Client> {
+  const res = await fetchApi(`/api/sessions/${id}/ws`, { headers: { Upgrade: "websocket" } });
+  expect(res.status).toBe(101);
+  const ws = res.webSocket!;
+  ws.accept();
+  return new Client(ws);
+}
+
+const key = (s: string) => `key-${s}-0123456789abcdef`;
+
+async function join(id: string, name: string, opts: Msg = {}): Promise<{ c: Client; welcome: Msg }> {
+  const c = await connect(id);
+  c.send({ t: "hello", name, client: "test/1", key: key(name), editor: true, ...opts });
+  const welcome = await c.next("welcome");
+  return { c, welcome };
+}
+
+const building = (k: string, s = "created") => ({
+  k,
+  s,
+  tags: { building: "yes" },
+  g: {
+    type: "LineString",
+    coordinates: [
+      [-93.27, 44.98],
+      [-93.269, 44.98],
+      [-93.269, 44.981],
+      [-93.27, 44.981],
+      [-93.27, 44.98],
+    ],
+  },
+});
+
+describe("HTTP API", () => {
+  it("creates a session with urls from the request origin", async () => {
+    const s = await createSession("Mapathon");
+    expect(s.id).toMatch(/^[0-9a-z]{16}$/);
+    expect(s.hostToken.length).toBeGreaterThanOrEqual(32);
+    expect(s.viewUrl).toBe(`${ORIGIN}/s/${s.id}`);
+    expect(s.wsUrl).toBe(`wss://live.example/api/sessions/${s.id}/ws`);
+
+    const info = await (await fetchApi(`/api/sessions/${s.id}`)).json<Msg>();
+    expect(info).toMatchObject({ id: s.id, title: "Mapathon", ended: false, peers: [] });
+    expect(typeof info.createdAt).toBe("number");
+  });
+
+  it("stores only a hash of the host token", async () => {
+    const s = await createSession();
+    const stub = env.SESSIONS.getByName(s.id);
+    await runInDurableObject(stub, async (_obj, state) => {
+      const rows = state.storage.sql.exec<{ v: string }>("SELECT v FROM meta").toArray();
+      expect(rows.some((r) => r.v.includes(s.hostToken))).toBe(false);
+    });
+  });
+
+  it("404s unknown sessions, and refuses a socket to them", async () => {
+    expect((await fetchApi("/api/sessions/0000000000000000")).status).toBe(404);
+    expect((await fetchApi("/api/sessions/not-an-id")).status).toBe(404);
+    const ws = await fetchApi("/api/sessions/0000000000000000/ws", { headers: { Upgrade: "websocket" } });
+    expect(ws.status).toBe(404);
+  });
+
+  it("sends CORS headers on /api", async () => {
+    const res = await fetchApi("/api/sessions", {
+      method: "OPTIONS",
+      headers: { Origin: "https://elsewhere.example", "Access-Control-Request-Method": "DELETE" },
+    });
+    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(res.headers.get("Access-Control-Allow-Methods")).toContain("DELETE");
+  });
+
+  it("rejects a bad title", async () => {
+    const res = await fetchApi("/api/sessions", { method: "POST", body: JSON.stringify({ title: 5 }) });
+    expect(res.status).toBe(400);
+  });
+});
+
+describe("WebSocket protocol", () => {
+  it("closes with 4000 when the first frame is not hello", async () => {
+    const s = await createSession();
+    const c = await connect(s.id);
+    c.send({ t: "cursor", at: [0, 0] });
+    expect((await c.closed).code).toBe(4000);
+
+    const c2 = await connect(s.id);
+    c2.send("not json");
+    expect((await c2.closed).code).toBe(4000);
+
+    const c3 = await connect(s.id);
+    c3.send({ t: "hello", name: "", client: "x", key: "short", editor: true });
+    expect((await c3.closed).code).toBe(4000);
+  });
+
+  it("answers ping with pong", async () => {
+    const s = await createSession();
+    const c = await connect(s.id);
+    c.send("ping");
+    await c.next("__pong");
+    c.close();
+  });
+
+  it("welcomes, relays cursors and views, and marks the host", async () => {
+    const s = await createSession("t");
+    const { c: a, welcome: wa } = await join(s.id, "ann", { hostToken: s.hostToken, osmUser: { id: 1, name: "ann_osm" } });
+    expect(wa.self).toBe("p1");
+    expect(wa.session).toMatchObject({ id: s.id, title: "t" });
+    expect(wa.peers).toEqual([
+      { id: "p1", name: "ann", color: "#e6194b", client: "test/1", editor: true, host: true, online: true, osmUser: { id: 1, name: "ann_osm" } },
+    ]);
+
+    const { c: b, welcome: wb } = await join(s.id, "bob", { editor: false, client: "web" });
+    expect(wb.self).toBe("p2");
+    expect(wb.peers.map((p: Msg) => [p.id, p.host, p.online, p.color])).toEqual([
+      ["p1", true, true, "#e6194b"],
+      ["p2", false, true, "#3cb44b"],
+    ]);
+    const joined = await a.next("peer");
+    expect(joined.peer).toMatchObject({ id: "p2", name: "bob", online: true, editor: false });
+
+    a.send({ t: "cursor", at: [-93.27, 44.98] });
+    expect(await b.next("cursor")).toEqual({ t: "cursor", from: "p1", at: [-93.27, 44.98] });
+    expect(await a.none("cursor")).toBe(true); // not echoed
+
+    a.send({ t: "cursor", at: null });
+    expect((await b.next("cursor")).at).toBeNull();
+
+    const view = { bbox: [-93.28, 44.97, -93.26, 44.99], zoom: 17.2 };
+    a.send({ t: "view", view });
+    expect(await b.next("view")).toEqual({ t: "view", from: "p1", view });
+
+    a.send({ t: "select", ids: ["w12", "n-3"] });
+    expect(await b.next("select")).toEqual({ t: "select", from: "p1", ids: ["w12", "n-3"] });
+
+    a.send({ t: "cursor", at: [-93.271, 44.981] });
+    await b.next("cursor");
+    const { c: late, welcome: wl } = await join(s.id, "cat");
+    expect(wl.cursors).toEqual({ p1: [-93.271, 44.981] });
+    expect(wl.views).toEqual({ p1: view });
+
+    // Rename
+    b.send({ t: "rename", name: "bobby" });
+    expect((await a.next("peer", (m) => m.peer.id === "p2")).peer.name).toBe("bobby");
+
+    // Leaving
+    b.close();
+    const left = await a.next("peer", (m) => m.peer.id === "p2");
+    expect(left.peer.online).toBe(false);
+    a.close();
+    late.close();
+  });
+
+  it("stores edits and shows them to a late joiner", async () => {
+    const s = await createSession();
+    const { c: a } = await join(s.id, "ann");
+    const { c: b } = await join(s.id, "bob");
+    await a.next("peer");
+
+    a.send({ t: "edits.reset", features: [building("w-1"), building("w-2"), { k: "n-5", s: "created", tags: { amenity: "cafe" }, g: { type: "Point", coordinates: [-93.27, 44.98] } }] });
+    const reset = await b.next("edits.reset");
+    expect(reset.from).toBe("p1");
+    expect(reset.features).toHaveLength(3);
+
+    a.send({ t: "edits.patch", put: [building("w-2", "modified"), { k: "r7", s: "deleted", tags: {}, g: null }], del: ["w-1"] });
+    const patch = await b.next("edits.patch");
+    expect(patch).toMatchObject({ from: "p1", del: ["w-1"] });
+    expect(patch.put.map((f: Msg) => f.k)).toEqual(["w-2", "r7"]);
+
+    const { c: late, welcome } = await join(s.id, "cat");
+    const keys = welcome.edits.p1.map((f: Msg) => `${f.k}:${f.s}`).sort();
+    expect(keys).toEqual(["n-5:created", "r7:deleted", "w-2:modified"]);
+
+    // Bad features are refused and not applied.
+    a.send({ t: "edits.patch", put: [{ k: "x1", s: "created" }], del: [] });
+    expect((await a.next("error")).code).toBe("bad_message");
+    a.send({ t: "edits.reset", features: "nope" });
+    expect((await a.next("error")).code).toBe("bad_message");
+
+    // Watchers cannot publish edits.
+    const { c: w } = await join(s.id, "wat", { editor: false });
+    w.send({ t: "edits.reset", features: [] });
+    expect((await w.next("error")).code).toBe("forbidden");
+
+    // An upload announcement becomes a chat message for everyone.
+    a.send({ t: "uploaded", changeset: 123456, count: 3 });
+    expect(await b.next("uploaded")).toEqual({ t: "uploaded", from: "p1", changeset: 123456, count: 3 });
+    const sys = await a.next("chat");
+    expect(sys.msg).toMatchObject({ from: "p1", kind: "uploaded", at: null });
+    expect(sys.msg.text).toContain("123456");
+
+    for (const c of [a, b, late, w]) c.close();
+  });
+
+  it("refuses frames over the limit without applying them", async () => {
+    const s = await createSession();
+    const { c: a } = await join(s.id, "ann");
+    const big = { t: "edits.reset", features: [{ ...building("w-1"), tags: { note: "x".repeat(200) } }], pad: "y".repeat(600 * 1024) };
+    a.send(big);
+    expect((await a.next("error")).code).toBe("too_big");
+    // Still connected.
+    a.send({ t: "chat", text: "still here", at: null });
+    expect((await a.next("chat")).msg.text).toBe("still here");
+    a.close();
+  });
+
+  it("gives a reconnecting key its peer id back", async () => {
+    const s = await createSession();
+    const { c: a, welcome: w1 } = await join(s.id, "ann");
+    a.send({ t: "edits.reset", features: [building("w-1")] });
+    await join(s.id, "bob");
+    a.close();
+    await new Promise((r) => setTimeout(r, 50));
+
+    const { c: again, welcome: w2 } = await join(s.id, "ann");
+    expect(w2.self).toBe(w1.self);
+    expect(w2.peers.find((p: Msg) => p.id === "p1").color).toBe("#e6194b");
+    expect(w2.edits.p1.map((f: Msg) => f.k)).toEqual(["w-1"]);
+    again.close();
+  });
+
+  it("broadcasts chat to everyone including the sender", async () => {
+    const s = await createSession();
+    const { c: a } = await join(s.id, "ann");
+    const { c: b } = await join(s.id, "bob");
+    a.send({ t: "chat", text: "  <b>hi</b> there ", at: [-93.27, 44.98] });
+    const [ma, mb] = await Promise.all([a.next("chat"), b.next("chat")]);
+    expect(ma).toEqual(mb);
+    expect(ma.msg).toMatchObject({ from: "p1", text: "<b>hi</b> there", at: [-93.27, 44.98], kind: "chat" });
+    expect(ma.msg.id).toMatch(/^m\d+$/);
+
+    a.send({ t: "chat", text: "", at: null });
+    expect((await a.next("error")).code).toBe("bad_message");
+    a.send({ t: "chat", text: "x".repeat(1001), at: null });
+    expect((await a.next("error")).code).toBe("bad_message");
+
+    const { c: late, welcome } = await join(s.id, "cat");
+    expect(welcome.chat.map((m: Msg) => m.text)).toEqual(["<b>hi</b> there"]);
+    for (const c of [a, b, late]) c.close();
+  });
+
+  it("enforces drawing permissions", async () => {
+    const s = await createSession();
+    const { c: host } = await join(s.id, "host", { hostToken: s.hostToken });
+    const { c: b } = await join(s.id, "bob", { editor: false });
+    const { c: c3 } = await join(s.id, "cat", { editor: false });
+
+    const stroke = { id: "d-p2-1", kind: "stroke", coords: [[-93.27, 44.98], [-93.26, 44.99]], color: "#3cb44b", width: 3, label: null };
+    b.send({ t: "draw.add", drawing: stroke });
+    const added = await c3.next("draw.add");
+    expect(added.drawing).toEqual({ ...stroke, from: "p2" });
+    await b.next("draw.add"); // sender gets it too
+
+    // Ids must carry the sender's own peer id.
+    c3.send({ t: "draw.add", drawing: { ...stroke, id: "d-p2-9" } });
+    expect((await c3.next("error")).code).toBe("bad_message");
+
+    // A non-host cannot remove someone else's drawing or clear everything.
+    c3.send({ t: "draw.remove", id: "d-p2-1" });
+    expect((await c3.next("error")).code).toBe("forbidden");
+    c3.send({ t: "draw.clear", mine: false });
+    expect((await c3.next("error")).code).toBe("forbidden");
+
+    // The owner can, and so can the host.
+    b.send({ t: "draw.add", drawing: { ...stroke, id: "d-p2-2", kind: "pin", coords: [[-93.27, 44.98]], label: "here" } });
+    await c3.next("draw.add");
+    b.send({ t: "draw.remove", id: "d-p2-1" });
+    expect(await c3.next("draw.remove")).toEqual({ t: "draw.remove", id: "d-p2-1", from: "p2" });
+    host.send({ t: "draw.remove", id: "d-p2-2" });
+    expect(await c3.next("draw.remove")).toEqual({ t: "draw.remove", id: "d-p2-2", from: "p1" });
+
+    c3.send({ t: "draw.add", drawing: { ...stroke, id: "d-p3-1", color: "#000000" } });
+    await b.next("draw.add");
+    c3.send({ t: "draw.clear", mine: true });
+    expect(await b.next("draw.clear")).toEqual({ t: "draw.clear", from: "p3", mine: true });
+
+    b.send({ t: "draw.add", drawing: { ...stroke, id: "d-p2-3" } });
+    await c3.next("draw.add");
+    host.send({ t: "draw.clear", mine: false });
+    await c3.next("draw.clear");
+    const { welcome } = await join(s.id, "dan");
+    expect(welcome.drawings).toEqual([]);
+
+    // Bad shapes.
+    b.send({ t: "draw.add", drawing: { ...stroke, id: "d-p2-4", width: 50 } });
+    expect((await b.next("error")).code).toBe("bad_message");
+    b.send({ t: "draw.add", drawing: { ...stroke, id: "d-p2-4", kind: "arrow", coords: [[0, 0]] } });
+    expect((await b.next("error")).code).toBe("bad_message");
+    for (const c of [host, b, c3]) c.close();
+  });
+
+  it("answers malformed frames with an error and keeps the socket", async () => {
+    const s = await createSession();
+    const { c: a } = await join(s.id, "ann");
+    for (const bad of ["{", "[]", "5", '{"t": 4}', '{"t":"nope"}', '{"t":"cursor","at":[500,0]}', '{"t":"view","view":{"bbox":[1,2],"zoom":3}}', '{"t":"select","ids":"w1"}']) {
+      a.send(bad);
+      expect((await a.next("error")).code, bad).toBe("bad_message");
+    }
+    a.send({ t: "chat", text: "ok", at: null });
+    await a.next("chat");
+    a.close();
+  });
+
+  it("lets the host end the session", async () => {
+    const s = await createSession();
+    const { c: a } = await join(s.id, "ann", { hostToken: s.hostToken });
+    const { c: b } = await join(s.id, "bob");
+
+    const wrong = await fetchApi(`/api/sessions/${s.id}`, { method: "DELETE", headers: { Authorization: "Bearer nope" } });
+    expect(wrong.status).toBe(403);
+    expect((await fetchApi(`/api/sessions/${s.id}`, { method: "DELETE" })).status).toBe(401);
+
+    const res = await fetchApi(`/api/sessions/${s.id}`, { method: "DELETE", headers: { Authorization: `Bearer ${s.hostToken}` } });
+    expect(res.status).toBe(204);
+    await a.next("session.end");
+    await b.next("session.end");
+    expect((await a.closed).code).toBe(4001);
+    expect((await b.closed).code).toBe(4001);
+
+    const info = await (await fetchApi(`/api/sessions/${s.id}`)).json<Msg>();
+    expect(info.ended).toBe(true);
+    const ws = await fetchApi(`/api/sessions/${s.id}/ws`, { headers: { Upgrade: "websocket" } });
+    expect(ws.status).toBe(404);
+
+    await runInDurableObject(env.SESSIONS.getByName(s.id), async (_obj, state) => {
+      const n = (t: string) => state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${t}`).one().n;
+      expect(n("peers") + n("edits") + n("chat") + n("drawings")).toBe(0);
+    });
+  });
+
+  it("keeps working across hibernation", async () => {
+    const s = await createSession();
+    const { c: a } = await join(s.id, "ann");
+    const { c: b } = await join(s.id, "bob");
+    await a.next("peer");
+    const view = { bbox: [-93.28, 44.97, -93.26, 44.99], zoom: 16 };
+    a.send({ t: "view", view });
+    await b.next("view");
+    await evictDurableObject(env.SESSIONS.getByName(s.id));
+
+    a.send({ t: "cursor", at: [-93.27, 44.98] });
+    expect(await b.next("cursor")).toEqual({ t: "cursor", from: "p1", at: [-93.27, 44.98] });
+    const { c: late, welcome } = await join(s.id, "cat");
+    expect(welcome.views).toEqual({ p1: view });
+    expect(welcome.peers.filter((p: Msg) => p.online).map((p: Msg) => p.id)).toEqual(["p1", "p2", "p3"]);
+    for (const c of [a, b, late]) c.close();
+  });
+
+  it("deletes an idle session when its alarm fires", async () => {
+    const s = await createSession();
+    const stub = env.SESSIONS.getByName(s.id);
+    const { c: a } = await join(s.id, "ann");
+    // Someone is connected: the alarm only reschedules.
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect((await fetchApi(`/api/sessions/${s.id}`)).status).toBe(200);
+    a.close();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect((await fetchApi(`/api/sessions/${s.id}`)).status).toBe(404);
+  });
+});
