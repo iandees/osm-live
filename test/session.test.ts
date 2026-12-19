@@ -235,6 +235,13 @@ describe("WebSocket protocol", () => {
     // Rename
     b.send({ t: "rename", name: "bobby" });
     expect((await a.next("peer", (m) => m.peer.id === "p2")).peer.name).toBe("bobby");
+    // ... and recolour, keeping the colour when a later rename leaves it out.
+    b.send({ t: "rename", name: "bobby", color: "#F58231" });
+    expect((await a.next("peer", (m) => m.peer.id === "p2")).peer.color).toBe("#f58231");
+    b.send({ t: "rename", name: "bob" });
+    expect((await a.next("peer", (m) => m.peer.id === "p2")).peer).toMatchObject({ name: "bob", color: "#f58231" });
+    b.send({ t: "rename", name: "bob", color: "red" });
+    expect((await b.next("error")).code).toBe("bad_message");
 
     // Leaving
     b.close();

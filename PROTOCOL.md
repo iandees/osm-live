@@ -89,7 +89,7 @@ View = {"bbox": [west, south, east, north], "zoom": 17.2}
 | `{"t":"cursor","at":[lon,lat]}` | `{"t":"cursor","from":"p1","at":[lon,lat]}` | Pointer over the map. `"at": null` when it leaves the map. Send at most ~15 a second. |
 | `{"t":"view","view":View}` | `{"t":"view","from":"p1","view":View}` | The visible area, so others can follow. Send when it settles, at most ~4 a second. |
 | `{"t":"select","ids":["w12","n-3"]}` | `{"t":"select","from":"p1","ids":[...]}` | What the mapper has selected (element keys, below). |
-| `{"t":"rename","name":"…"}` | `{"t":"peer","peer":Peer}` | |
+| `{"t":"rename","name":"…","color":"#rrggbb"}` | `{"t":"peer","peer":Peer}` (sender included) | Change your name and, optionally, your colour (cursor, edits, sketches, photos; it starts as one the server picks). Leaving `color` out keeps it. |
 | `{"t":"location","loc":Location}` | `{"t":"location","from":"p1","loc":Location}` | The device's own position, for someone out in the field with a phone. Only ever sent while the person has turned sharing on; `"loc": null` when they turn it off. Send at most one every ~2 seconds. |
 
 ```json

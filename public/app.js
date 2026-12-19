@@ -6,6 +6,7 @@ const $ = (id) => document.getElementById(id);
 
 const SESSION_ID = (location.pathname.match(/^\/s\/([0-9a-z]{16})\/?$/) || [])[1] || null;
 const NAME_KEY = "osm-live:name";
+const COLOR_KEY = "osm-live:color";
 const keyFor = (id) => `osm-live:key:${id}`;
 const CURSOR_MS = 66; // ~15 a second
 const VIEW_MS = 250; // ~4 a second
@@ -38,7 +39,6 @@ const state = {
   fitted: false,
   ended: false,
   drawCounter: 0,
-  colorChosen: false,
   tool: "none",
   pinChat: false,
   pendingChatAt: null,
@@ -843,9 +843,7 @@ function nextDrawingId() {
   return `d-${state.self}-${state.drawCounter}`;
 }
 
-function drawColor() {
-  return $("draw-color").value || peerColor(state.self);
-}
+const drawColor = () => peerColor(state.self);
 
 // ------------------------------------------------------------------ people
 
@@ -1161,6 +1159,32 @@ function resetMarkers() {
   photoMarkers.clear();
 }
 
+/** Someone picked a new colour: rebuild what of theirs is drawn in it. */
+function recolor(peerId) {
+  const c = state.cursors.get(peerId);
+  if (c) {
+    c.marker.remove();
+    state.cursors.delete(peerId);
+    if (c.target) setCursor(peerId, c.target);
+  }
+  for (const [id, mk] of chatPins) {
+    if (state.chat.find((x) => x.id === id)?.from === peerId) {
+      mk.remove();
+      chatPins.delete(id);
+    }
+  }
+  for (const [id, mk] of photoMarkers) {
+    if (state.photos.get(id)?.from === peerId) {
+      mk.remove();
+      photoMarkers.delete(id);
+    }
+  }
+  renderChatPins();
+  renderPhotos();
+  renderLocations();
+  if (state.following === peerId) $("follow-swatch").style.background = safeColor(peerColor(peerId));
+}
+
 function handle(m) {
   switch (m.t) {
     case "welcome": {
@@ -1185,7 +1209,11 @@ function handle(m) {
         const mm = d.id.match(/^d-(p\d+)-(\d+)$/);
         if (mm && mm[1] === state.self) state.drawCounter = Math.max(state.drawCounter, Number(mm[2]));
       }
-      if (!state.colorChosen) $("draw-color").value = peerColor(state.self);
+      // The colour we chose, kept across sessions: the server starts us on one of its own.
+      const want = savedColor();
+      if (want && want !== peerColor(state.self)) {
+        ws.send(JSON.stringify({ t: "rename", name: me()?.name || localStorage.getItem(NAME_KEY) || "Guest", color: want }));
+      }
       const title = m.session.title || "Live mapping session";
       $("title").textContent = title;
       document.title = `${title} · live`;
@@ -1218,6 +1246,7 @@ function handle(m) {
       if (!prev && m.peer.id !== state.self) toast(`${m.peer.name} joined`);
       renderPeople();
       if (!prev || prev.color !== m.peer.color) renderEdits();
+      if (prev && prev.color !== m.peer.color) recolor(m.peer.id);
       renderSelections();
       break;
     }
@@ -1343,7 +1372,6 @@ function setTool(tool) {
 }
 
 for (const b of document.querySelectorAll(".tool[data-tool]")) b.addEventListener("click", () => setTool(b.dataset.tool));
-$("draw-color").addEventListener("input", () => (state.colorChosen = true));
 
 $("undo").addEventListener("click", undo);
 function undo() {
@@ -1592,11 +1620,39 @@ $("copy-link").addEventListener("click", async () => {
   }
 });
 
-function askName(initial) {
+// Colours to pick from: the server's palette, minus the ones too light to
+// see on a map.
+const COLORS = ["#e6194b", "#f58231", "#9a6324", "#808000", "#3cb44b", "#469990", "#42d4f4", "#4363d8", "#000075", "#911eb4", "#f032e6", "#800000"];
+
+/** Fill the colour picker, with `current` chosen (a custom colour gets its own swatch). */
+function renderSwatches(current) {
+  const box = $("swatches");
+  box.replaceChildren();
+  const colors = current && !COLORS.includes(current) ? [...COLORS, current] : COLORS;
+  for (const c of colors) {
+    const input = el("input", { type: "radio", name: "color", value: c, "aria-label": c });
+    input.checked = c === current;
+    const dot = el("span", { class: "swatch-dot" });
+    dot.style.background = c;
+    box.append(el("label", { class: "swatch-opt", title: c }, input, dot));
+  }
+  // Anything else: the browser's own picker.
+  const custom = el("input", { type: "color", class: "swatch-custom", "aria-label": "Another colour", title: "Another colour" });
+  custom.value = current || "#e6194b";
+  custom.addEventListener("change", () => renderSwatches(custom.value.toLowerCase()));
+  box.append(custom);
+}
+
+/** Ask for a name and colour; resolves `{ name, color }` (`color` null if none was picked). */
+function askName(initial, color, first) {
   return new Promise((resolve) => {
     const d = $("name-dialog");
     const input = $("name-input");
     input.value = initial || "";
+    $("name-title").textContent = first ? "Join the live session" : "You";
+    $("name-intro").hidden = !first;
+    $("name-ok").textContent = first ? "Join" : "Save";
+    renderSwatches(color);
     const done = () => {
       const name = input.value.trim().slice(0, 40);
       if (!name) {
@@ -1604,7 +1660,8 @@ function askName(initial) {
         return;
       }
       d.removeEventListener("close", done);
-      resolve(name);
+      const picked = d.querySelector('input[name="color"]:checked')?.value || null;
+      resolve({ name, color: picked });
     };
     d.addEventListener("close", done);
     d.addEventListener("cancel", (e) => initial || e.preventDefault(), { once: true });
@@ -1613,11 +1670,18 @@ function askName(initial) {
   });
 }
 
+/** Our colour as we last chose it, if we ever did. */
+const savedColor = () => {
+  const c = localStorage.getItem(COLOR_KEY);
+  return c && /^#[0-9a-f]{6}$/.test(c) ? c : null;
+};
+
 $("me").addEventListener("click", async () => {
-  const name = await askName(localStorage.getItem(NAME_KEY));
-  if (name && name !== localStorage.getItem(NAME_KEY)) {
+  const { name, color } = await askName(localStorage.getItem(NAME_KEY), me()?.color || savedColor(), false);
+  if (color) localStorage.setItem(COLOR_KEY, color);
+  if (name !== localStorage.getItem(NAME_KEY) || (color && color !== me()?.color)) {
     localStorage.setItem(NAME_KEY, name);
-    send({ t: "rename", name });
+    send({ t: "rename", name, ...(color ? { color } : {}) });
   }
 });
 
@@ -1638,7 +1702,11 @@ async function start() {
   } catch {
     // try the socket anyway
   }
-  if (!localStorage.getItem(NAME_KEY)) localStorage.setItem(NAME_KEY, await askName(""));
+  if (!localStorage.getItem(NAME_KEY)) {
+    const { name, color } = await askName("", savedColor(), true);
+    localStorage.setItem(NAME_KEY, name);
+    if (color) localStorage.setItem(COLOR_KEY, color);
+  }
   connect();
 }
 

@@ -515,7 +515,14 @@ export class LiveSession extends DurableObject<Env> {
       case "rename": {
         const name = parseName(m.name);
         if (name === null) return this.error(ws, "bad_message", `name must be 1–${LIMITS.nameChars} chars`);
-        this.sql.exec("UPDATE peers SET name = ? WHERE id = ?", name, from);
+        let color: string | null = null;
+        if (m.color !== undefined && m.color !== null) {
+          if (typeof m.color !== "string" || !/^#[0-9a-fA-F]{6}$/.test(m.color)) {
+            return this.error(ws, "bad_message", "color must be #rrggbb");
+          }
+          color = m.color.toLowerCase();
+        }
+        this.sql.exec("UPDATE peers SET name = ?, color = COALESCE(?, color) WHERE id = ?", name, color, from);
         // Sender included, so it sees the name as the server stored it.
         return this.broadcast({ t: "peer", peer: this.peer(from) });
       }
