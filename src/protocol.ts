@@ -1,4 +1,4 @@
-// Wire types and validation for the live-session protocol (docs/live-sessions.md).
+// Wire types and validation for the live-session protocol (PROTOCOL.md).
 // Every parser takes untrusted JSON and returns either a clean value or an
 // error string; nothing here throws on bad input.
 
@@ -17,7 +17,36 @@ export const LIMITS = {
   selectIds: 5_000,
   tagCount: 500,
   tagChars: 255,
+  photosPerSession: 300,
+  photoBytes: 8 * 1024 * 1024,
+  thumbBytes: 512 * 1024,
+  captionChars: 280,
 } as const;
+
+/** Photos (and their records) are deleted this long after they are posted. */
+export const PHOTO_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const PHOTO_TYPES = ["image/jpeg", "image/webp", "image/png"] as const;
+export const PHOTO_ID_RE = /^ph[0-9a-z]{14}$/;
+
+/** A photo pinned to the map. Its image is at `/api/sessions/<session>/photos/<id>` (`?thumb` for a small one). */
+export interface Photo {
+  id: string;
+  from: string;
+  ts: number;
+  at: LonLat;
+  caption: string | null;
+  w: number;
+  h: number;
+}
+
+/** An optional caption: `null` when empty, `undefined` when too long. */
+export function parseCaption(v: unknown): string | null | undefined {
+  if (v === undefined || v === null || v === "") return null;
+  if (typeof v !== "string") return undefined;
+  const s = v.replace(CONTROL, "").replace(/[\t\n]/g, " ").trim();
+  if (!s) return null;
+  return charLen(s) > LIMITS.captionChars ? undefined : s;
+}
 
 export type LonLat = [number, number];
 

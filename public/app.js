@@ -1,4 +1,4 @@
-// Web viewer for osm-gpui live sessions. Protocol: docs/live-sessions.md.
+// Web viewer for OSM live sessions. Protocol: PROTOCOL.md.
 // All user-supplied text is put in the page with textContent, never innerHTML.
 
 const maplibregl = window.maplibregl;
@@ -29,6 +29,7 @@ const state = {
   views: new Map(), // peer id -> View
   selections: new Map(), // peer id -> [element keys]
   locations: new Map(), // peer id -> { at, acc }, others only
+  photos: new Map(), // photo id -> Photo
   myLocation: null, // { at, acc } while sharing and fixed
   sharingLocation: false,
   clockOffset: 0, // server clock minus ours, from welcome.now
@@ -316,6 +317,9 @@ function coordsOf(g, out) {
 function editsBounds() {
   const pts = [];
   for (const set of state.edits.values()) for (const f of set.values()) coordsOf(f.g, pts);
+  // With no edits yet, what people have reported from the field.
+  if (!pts.length) for (const p of state.photos.values()) pts.push(p.at);
+  if (!pts.length) for (const l of state.locations.values()) pts.push(l.at);
   if (!pts.length) return null;
   let [w, s, e, n] = [180, 90, -180, -90];
   for (const [x, y] of pts) {
@@ -613,6 +617,173 @@ if ("geolocation" in navigator && window.isSecureContext) {
   $("share-location").hidden = false;
   $("share-location").addEventListener("click", () => setSharingLocation(!state.sharingLocation));
 }
+
+// ------------------------------------------------------------------ photos
+
+const PHOTO_MAX_PX = 2048;
+const THUMB_PX = 240;
+const photoMarkers = new Map(); // photo id -> Marker
+const PHOTO_ID = /^ph[0-9a-z]{14}$/;
+const photoUrl = (id, thumb = false) => `/api/sessions/${SESSION_ID}/photos/${id}${thumb ? "?thumb" : ""}`;
+const onPhone = () => window.matchMedia("(pointer: coarse)").matches;
+
+function addPhoto(p) {
+  if (!PHOTO_ID.test(p.id)) return;
+  state.photos.set(p.id, p);
+  renderPhotos();
+}
+
+function removePhoto(id) {
+  state.photos.delete(id);
+  if ($("photo-view").open && $("photo-view").dataset.id === id) $("photo-view").close();
+  renderPhotos();
+}
+
+function renderPhotos() {
+  for (const [id, mk] of photoMarkers) {
+    if (!state.photos.has(id)) {
+      mk.remove();
+      photoMarkers.delete(id);
+    }
+  }
+  for (const p of state.photos.values()) {
+    if (photoMarkers.has(p.id)) continue;
+    const img = el("img", { src: photoUrl(p.id, true), alt: p.caption || `Photo from ${peerName(p.from)}`, loading: "lazy", draggable: "false" });
+    const frame = el("div", { class: "photo-pin-frame" }, img);
+    frame.style.borderColor = safeColor(peerColor(p.from));
+    const stem = el("div", { class: "photo-pin-stem" });
+    stem.style.background = safeColor(peerColor(p.from));
+    const elm = el("button", { class: "photo-pin", type: "button", title: p.caption ? `${peerName(p.from)}: ${p.caption}` : `Photo from ${peerName(p.from)}` }, frame, stem);
+    elm.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openPhoto(p.id);
+    });
+    photoMarkers.set(p.id, new maplibregl.Marker({ element: elm, anchor: "bottom" }).setLngLat(p.at).addTo(map));
+  }
+}
+
+function openPhoto(id) {
+  const p = state.photos.get(id);
+  if (!p) return;
+  const d = $("photo-view");
+  d.dataset.id = id;
+  const img = $("photo-full");
+  img.src = photoUrl(id);
+  img.alt = p.caption || `Photo from ${peerName(p.from)}`;
+  img.width = p.w;
+  img.height = p.h;
+  $("photo-author").textContent = peerName(p.from);
+  $("photo-swatch").style.background = safeColor(peerColor(p.from));
+  $("photo-time").textContent = fmtTime(p.ts);
+  $("photo-text").textContent = p.caption || "";
+  $("photo-delete").hidden = !(p.from === state.self || me()?.host);
+  d.showModal();
+}
+
+$("photo-close").addEventListener("click", () => $("photo-view").close());
+$("photo-view").addEventListener("click", (e) => e.target === $("photo-view") && $("photo-view").close());
+$("photo-delete").addEventListener("click", () => {
+  const id = $("photo-view").dataset.id;
+  if (id && confirm("Delete this photo for everyone?") && send({ t: "photo.remove", id })) $("photo-view").close();
+});
+
+/** `img` drawn at most `max` pixels on its long side, as a JPEG blob. */
+function scaled(img, max, quality) {
+  const s = Math.min(1, max / Math.max(img.width, img.height));
+  const w = Math.max(1, Math.round(img.width * s));
+  const h = Math.max(1, Math.round(img.height * s));
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  c.getContext("2d").drawImage(img, 0, 0, w, h);
+  return new Promise((resolve, reject) => c.toBlob((b) => (b ? resolve({ blob: b, w, h }) : reject(new Error("could not encode"))), "image/jpeg", quality));
+}
+
+/** Where a new photo goes: here (a phone in the field) or the map's centre. */
+function photoPlace() {
+  const centre = () => {
+    const c = map.getCenter().wrap();
+    return { at: [round(c.lng), round(c.lat)], where: "Pinned at the centre of the map." };
+  };
+  if (state.sharingLocation && state.myLocation) return Promise.resolve({ at: state.myLocation.at, where: "Pinned where you are." });
+  if (!onPhone() || !("geolocation" in navigator) || !window.isSecureContext) return Promise.resolve(centre());
+  return new Promise((resolve) => {
+    navigator.geolocation.getCurrentPosition(
+      (pos) => resolve({ at: [round(pos.coords.longitude), round(pos.coords.latitude)], where: "Pinned where you are." }),
+      () => resolve({ ...centre(), where: "Couldn't find where you are, so it's pinned at the centre of the map." }),
+      { enableHighAccuracy: true, maximumAge: 60000, timeout: 10000 },
+    );
+  });
+}
+
+let pendingPhoto = null; // { full, thumb, at }
+
+$("photo-btn").addEventListener("click", () => {
+  if (!state.self) return toast("Not connected — try again in a moment");
+  $("photo-input").value = "";
+  $("photo-input").click();
+});
+
+$("photo-input").addEventListener("change", async () => {
+  const file = $("photo-input").files?.[0];
+  if (!file) return;
+  toast("Getting the photo ready…", 2000);
+  try {
+    // Re-encoding drops the file's metadata (camera GPS tags and all).
+    const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+    const [full, thumb, place] = await Promise.all([scaled(bitmap, PHOTO_MAX_PX, 0.85), scaled(bitmap, THUMB_PX, 0.75), photoPlace()]);
+    bitmap.close?.();
+    pendingPhoto = { full, thumb, at: place.at };
+    const preview = $("photo-preview");
+    if (preview.src) URL.revokeObjectURL(preview.src);
+    preview.src = URL.createObjectURL(thumb.blob);
+    $("photo-where").textContent = place.where;
+    $("photo-caption").value = "";
+    $("photo-post").disabled = false;
+    $("photo-compose").showModal();
+  } catch (err) {
+    console.error(err);
+    toast("Couldn't read that photo", 4000);
+  }
+});
+
+$("photo-cancel").addEventListener("click", () => {
+  pendingPhoto = null;
+  $("photo-compose").close();
+});
+
+$("photo-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!pendingPhoto) return;
+  const { full, thumb, at } = pendingPhoto;
+  const form = new FormData();
+  form.set("photo", full.blob, "photo.jpg");
+  form.set("thumb", thumb.blob, "thumb.jpg");
+  form.set("at", at.join(","));
+  form.set("w", String(full.w));
+  form.set("h", String(full.h));
+  const caption = $("photo-caption").value.trim();
+  if (caption) form.set("caption", caption);
+  $("photo-post").disabled = true;
+  $("photo-compose").close();
+  toast("Uploading photo…", 60000);
+  try {
+    const r = await fetch(`/api/sessions/${SESSION_ID}/photos`, { method: "POST", headers: { "X-Live-Key": sessionKey() }, body: form });
+    if (!r.ok) {
+      const why = await r.json().catch(() => ({}));
+      throw new Error(why.error || `HTTP ${r.status}`);
+    }
+    const p = await r.json();
+    pendingPhoto = null;
+    addPhoto(p); // the socket brings it too; whichever comes first
+    toast("Photo posted");
+    unfollow();
+    state.fitted = true;
+    map.flyTo({ center: p.at, zoom: Math.max(map.getZoom(), 17), duration: 900 });
+  } catch (err) {
+    toast(`Couldn't post the photo: ${err.message}`, 6000);
+  }
+});
 
 // ------------------------------------------------------------------ drawings
 
@@ -986,6 +1157,8 @@ function resetMarkers() {
   chatPins.clear();
   for (const lm of locMarkers.values()) lm.marker.remove();
   locMarkers.clear();
+  for (const m of photoMarkers.values()) m.remove();
+  photoMarkers.clear();
 }
 
 function handle(m) {
@@ -1006,6 +1179,7 @@ function handle(m) {
       state.views = new Map(Object.entries(m.views || {}));
       state.selections = new Map(Object.entries(m.selections || {}));
       state.locations = new Map(Object.entries(m.locations || {}));
+      state.photos = new Map((m.photos || []).filter((p) => PHOTO_ID.test(p.id)).map((p) => [p.id, p]));
       state.clockOffset = typeof m.now === "number" ? m.now - Date.now() : 0;
       for (const d of state.drawings.values()) {
         const mm = d.id.match(/^d-(p\d+)-(\d+)$/);
@@ -1023,6 +1197,7 @@ function handle(m) {
       renderDrawings();
       renderChat();
       renderLocations();
+      renderPhotos();
       if (map.loaded()) initialFit();
       else map.once("load", initialFit);
       sendView();
@@ -1051,6 +1226,13 @@ function handle(m) {
       break;
     case "location":
       setLocation(m.from, m.loc);
+      break;
+    case "photo.add":
+      if (!state.photos.has(m.photo.id) && m.photo.from !== state.self) toast(`${peerName(m.photo.from)} posted a photo`);
+      addPhoto(m.photo);
+      break;
+    case "photo.remove":
+      removePhoto(m.id);
       break;
     case "view":
       state.views.set(m.from, m.view);

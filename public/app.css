@@ -200,6 +200,23 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
 .dialog label { display: block; font-weight: 600; font-size: 13px; margin-bottom: 6px; }
 .dialog input { width: 100%; height: 40px; padding: 0 12px; border: 1px solid var(--line); border-radius: 9px; font-size: 16px; }
 .dialog-actions { display: flex; justify-content: flex-end; margin-top: 16px; }
+.dialog-actions .btn + .btn { margin-left: 8px; }
+
+/* ------------------------------------------------------------------ photos */
+.photo-pin { display: flex; flex-direction: column; align-items: center; padding: 0; border: 0; background: none; cursor: pointer; }
+.photo-pin-frame { width: 52px; height: 52px; border-radius: 10px; border: 3px solid; background: #fff; overflow: hidden; box-shadow: var(--shadow); }
+.photo-pin-frame img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.photo-pin-stem { width: 3px; height: 9px; }
+.photo-pin:hover .photo-pin-frame, .photo-pin:focus-visible .photo-pin-frame { transform: scale(1.08); }
+.photo-dialog #photo-preview { display: block; width: 100%; max-height: 40vh; object-fit: contain; border-radius: 10px; background: var(--bg-soft); margin: 8px 0 14px; }
+.photo-where { margin: 8px 0 0 !important; font-size: 13px; }
+.photo-view { padding: 0; width: min(960px, calc(100vw - 24px)); overflow: hidden; background: #111; }
+.photo-view img { display: block; width: 100%; height: auto; max-height: 78vh; object-fit: contain; background: #111; }
+.photo-meta { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; padding: 12px 16px; background: var(--bg); }
+.photo-who { display: flex; align-items: center; gap: 7px; }
+.photo-caption { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.photo-caption:empty { display: none; }
+.photo-actions { display: flex; gap: 6px; flex: none; }
 
 .overlay { position: absolute; inset: 0; z-index: 10; display: grid; place-items: center; background: rgba(16, 24, 40, 0.5); }
 .overlay-card { max-width: 420px; margin: 16px; padding: 24px 28px; background: #fff; border-radius: 16px; box-shadow: var(--shadow); text-align: center; }
@@ -209,6 +226,11 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
 .maplibregl-ctrl-bottom-right { right: calc(var(--panel-w) + 20px); }
 
 .only-narrow { display: none; }
+
+/* Phones and tablets have no editor listening on a Remote Control port. */
+@media (pointer: coarse), (max-width: 760px) {
+  #join-editor { display: none; }
+}
 
 /* ------------------------------------------------------------------ narrow screens */
 @media (max-width: 760px) {
@@ -227,6 +249,10 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
   .tool { width: 50px; }
   .tool span { font-size: 10px; }
   .tool-sep { width: 1px; height: auto; margin: 6px 2px; }
+  /* In the field, photos and location come first. */
+  #photo-btn { order: -3; }
+  #share-location { order: -2; }
+  .tool-sep.field-sep { order: -1; }
   .follow-banner, .toast { transform: translateX(-50%); }
   .follow-banner { top: calc(var(--top-h) + 16px); }
   .toast { bottom: 90px; }

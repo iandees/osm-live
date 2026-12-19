@@ -19,14 +19,34 @@ import {
   type LonLat,
   type OsmUser,
   type Peer,
+  type Photo,
   type View,
+  PHOTO_ID_RE,
+  PHOTO_TTL_MS,
 } from "./protocol";
-import { colorFor, sameHex, sha256Hex } from "./util";
+import { colorFor, randomId, sameHex, sha256Hex } from "./util";
 
 export interface Env {
   SESSIONS: DurableObjectNamespace<LiveSession>;
+  /** Photo bytes, at `<session id>/<photo id>` and `<session id>/<photo id>.t` (thumbnail). */
+  PHOTOS: R2Bucket;
   ASSETS?: Fetcher;
 }
+
+export interface PhotoUpload {
+  keyHash: string;
+  at: LonLat;
+  caption: string | null;
+  w: number;
+  h: number;
+  type: string;
+  photo: ArrayBuffer;
+  thumb: ArrayBuffer;
+}
+
+export type PhotoResult =
+  | { ok: true; photo: Photo }
+  | { ok: false; status: 403 | 404 | 409; error: string };
 
 /** Deleted this long after the last socket goes away. */
 export const IDLE_MS = 24 * 60 * 60 * 1000;
@@ -106,6 +126,13 @@ export class LiveSession extends DurableObject<Env> {
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS photos (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        peer TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        json TEXT NOT NULL
+      );
     `);
   }
 
@@ -167,6 +194,7 @@ export class LiveSession extends DurableObject<Env> {
       }
     }
     const info = this.sessionInfo();
+    await this.deleteAllPhotos(info.id);
     await this.ctx.storage.deleteAll();
     // Keep a tombstone so the id reads as ended (not unknown) until it expires.
     this.migrate();
@@ -179,8 +207,86 @@ export class LiveSession extends DurableObject<Env> {
     return "ok";
   }
 
+  // ---------------------------------------------------------------- photos
+
+  /** Store a photo someone in the session posted, and show it to everyone. */
+  async addPhoto(up: PhotoUpload): Promise<PhotoResult> {
+    if (!this.exists() || this.ended()) return { ok: false, status: 404, error: "no such session" };
+    const row = this.sql.exec<{ id: string }>("SELECT id FROM peers WHERE key_hash = ?", up.keyHash).toArray()[0];
+    if (!row) return { ok: false, status: 403, error: "join the session before posting photos" };
+    await this.prunePhotos();
+    const n = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM photos").one().n;
+    if (n >= LIMITS.photosPerSession) {
+      return { ok: false, status: 409, error: `at most ${LIMITS.photosPerSession} photos per session` };
+    }
+    const sid = this.meta("id")!;
+    const id = `ph${randomId(14)}`;
+    const meta = { httpMetadata: { contentType: up.type }, customMetadata: { session: sid, peer: row.id } };
+    await Promise.all([
+      this.env.PHOTOS.put(`${sid}/${id}`, up.photo, meta),
+      this.env.PHOTOS.put(`${sid}/${id}.t`, up.thumb, { ...meta, httpMetadata: { contentType: "image/jpeg" } }),
+    ]);
+    // The session may have ended while the bytes were uploading.
+    if (!this.exists() || this.ended()) {
+      await this.env.PHOTOS.delete([`${sid}/${id}`, `${sid}/${id}.t`]);
+      return { ok: false, status: 404, error: "no such session" };
+    }
+    const photo: Photo = { id, from: row.id, ts: Date.now(), at: up.at, caption: up.caption, w: up.w, h: up.h };
+    this.sql.exec("INSERT INTO photos (id, peer, ts, json) VALUES (?, ?, ?, ?)", id, row.id, photo.ts, JSON.stringify(photo));
+    this.broadcast({ t: "photo.add", photo });
+    return { ok: true, photo };
+  }
+
+  private photos(): Photo[] {
+    return this.sql
+      .exec<{ json: string }>("SELECT json FROM photos WHERE ts > ? ORDER BY seq", Date.now() - PHOTO_TTL_MS)
+      .toArray()
+      .map((r) => JSON.parse(r.json) as Photo);
+  }
+
+  /** Delete photos past their time, and tell whoever is here. */
+  private async prunePhotos() {
+    const old = this.sql
+      .exec<{ id: string }>("SELECT id FROM photos WHERE ts <= ?", Date.now() - PHOTO_TTL_MS)
+      .toArray()
+      .map((r) => r.id);
+    if (!old.length) return;
+    const sid = this.meta("id")!;
+    await this.env.PHOTOS.delete(old.flatMap((id) => [`${sid}/${id}`, `${sid}/${id}.t`]));
+    for (const id of old) {
+      this.sql.exec("DELETE FROM photos WHERE id = ?", id);
+      this.broadcast({ t: "photo.remove", id, from: null });
+    }
+  }
+
+  private async deleteAllPhotos(sid: string) {
+    let cursor: string | undefined;
+    do {
+      const page = await this.env.PHOTOS.list({ prefix: `${sid}/`, cursor, limit: 1000 });
+      if (page.objects.length) await this.env.PHOTOS.delete(page.objects.map((o) => o.key));
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+  }
+
+  private async onPhotoRemove(ws: WebSocket, from: string, m: Record<string, unknown>) {
+    if (typeof m.id !== "string" || !PHOTO_ID_RE.test(m.id)) {
+      return this.error(ws, "bad_message", "photo.remove needs a photo id");
+    }
+    const id = m.id;
+    const row = this.sql.exec<{ peer: string }>("SELECT peer FROM photos WHERE id = ?", id).toArray()[0];
+    if (!row) return;
+    if (row.peer !== from && !this.peer(from)?.host) {
+      return this.error(ws, "forbidden", "only the host can remove other people's photos");
+    }
+    this.sql.exec("DELETE FROM photos WHERE id = ?", id);
+    this.broadcast({ t: "photo.remove", id, from });
+    const sid = this.meta("id")!;
+    await this.env.PHOTOS.delete([`${sid}/${id}`, `${sid}/${id}.t`]);
+  }
+
   async alarm(): Promise<void> {
     if (!this.ended() && this.liveSockets().length > 0) {
+      await this.prunePhotos();
       await this.ctx.storage.setAlarm(Date.now() + IDLE_MS);
       return;
     }
@@ -191,6 +297,8 @@ export class LiveSession extends DurableObject<Env> {
         // ignore
       }
     }
+    const id = this.meta("id");
+    if (id) await this.deleteAllPhotos(id);
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     this.selections.clear();
@@ -370,6 +478,7 @@ export class LiveSession extends DurableObject<Env> {
       views,
       selections,
       locations,
+      photos: this.photos(),
     };
   }
 
@@ -429,6 +538,12 @@ export class LiveSession extends DurableObject<Env> {
         return this.onDrawRemove(ws, from, m);
       case "draw.clear":
         return this.onDrawClear(ws, from, m);
+      case "photo.remove":
+        this.onPhotoRemove(ws, from, m).catch((e) => {
+          console.error("photo.remove failed", e);
+          this.error(ws, "bad_message", "could not remove that photo");
+        });
+        return;
       case "hello":
         return this.error(ws, "bad_message", "already joined");
       default:

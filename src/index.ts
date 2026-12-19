@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { parseTitle } from "./protocol";
+import { LIMITS, PHOTO_ID_RE, PHOTO_TYPES, parseCaption, parseLonLat, parseTitle } from "./protocol";
 import { LiveSession, type Env } from "./session";
 import { SESSION_ID_RE, randomId, sha256Hex } from "./util";
 
@@ -13,7 +13,7 @@ app.use(
   cors({
     origin: "*",
     allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
-    allowHeaders: ["Content-Type", "Authorization"],
+    allowHeaders: ["Content-Type", "Authorization", "X-Live-Key"],
     maxAge: 86400,
   }),
 );
@@ -77,6 +77,85 @@ app.get("/api/sessions/:id/ws", async (c) => {
     return c.text("expected a WebSocket upgrade", 426);
   }
   return c.env.SESSIONS.getByName(id).fetch(c.req.raw);
+});
+
+/** What an image's first bytes say it is. */
+function imageType(buf: ArrayBuffer): string | null {
+  const b = new Uint8Array(buf.slice(0, 12));
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  const ascii = (from: number, to: number) => String.fromCharCode(...b.slice(from, to));
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "image/webp";
+  return null;
+}
+
+// Post a photo: multipart form with `photo` and `thumb` (a JPEG ≤ 512 KiB)
+// files, `at` ("lon,lat"), `w` and `h` (the photo's pixel size) and an
+// optional `caption`. `X-Live-Key` is the client's session key (the one in
+// its `hello`), so only people in the session can post.
+app.post("/api/sessions/:id/photos", async (c) => {
+  const id = c.req.param("id");
+  if (!SESSION_ID_RE.test(id)) return c.json({ error: "not found" }, 404);
+  const key = c.req.header("X-Live-Key") ?? "";
+  if (!/^[\x21-\x7e]{16,64}$/.test(key)) return c.json({ error: "needs X-Live-Key" }, 401);
+  const length = Number(c.req.header("Content-Length") ?? 0);
+  if (length > LIMITS.photoBytes + LIMITS.thumbBytes + 64 * 1024) return c.json({ error: "photo too big" }, 413);
+  let form: Record<string, unknown>;
+  try {
+    form = await c.req.parseBody();
+  } catch {
+    return c.json({ error: "body must be multipart/form-data" }, 400);
+  }
+  const { photo, thumb } = form;
+  if (!(photo instanceof File) || !(thumb instanceof File)) return c.json({ error: "needs photo and thumb files" }, 400);
+  if (!(PHOTO_TYPES as readonly string[]).includes(photo.type)) return c.json({ error: "photo must be JPEG, WebP or PNG" }, 415);
+  if (thumb.type !== "image/jpeg") return c.json({ error: "thumb must be a JPEG" }, 415);
+  if (photo.size > LIMITS.photoBytes || thumb.size > LIMITS.thumbBytes || !photo.size || !thumb.size) {
+    return c.json({ error: "photo too big (or empty)" }, 413);
+  }
+  const at = typeof form.at === "string" ? parseLonLat(form.at.split(",").map(Number)) : null;
+  if (!at) return c.json({ error: "at must be lon,lat" }, 400);
+  const w = Number(form.w);
+  const h = Number(form.h);
+  const okSize = (n: number) => Number.isInteger(n) && n > 0 && n <= 20_000;
+  if (!okSize(w) || !okSize(h)) return c.json({ error: "w and h must be the photo's size in pixels" }, 400);
+  const caption = parseCaption(form.caption);
+  if (caption === undefined) return c.json({ error: `caption must be at most ${LIMITS.captionChars} chars` }, 400);
+
+  const photoBytes = await photo.arrayBuffer();
+  const thumbBytes = await thumb.arrayBuffer();
+  if (imageType(photoBytes) !== photo.type || imageType(thumbBytes) !== "image/jpeg") {
+    return c.json({ error: "that file is not the image it says it is" }, 415);
+  }
+
+  const result = await c.env.SESSIONS.getByName(id).addPhoto({
+    keyHash: await sha256Hex(key),
+    at,
+    caption,
+    w,
+    h,
+    type: photo.type,
+    photo: photoBytes,
+    thumb: thumbBytes,
+  });
+  if (!result.ok) return c.json({ error: result.error }, result.status);
+  return c.json(result.photo, 201);
+});
+
+app.get("/api/sessions/:id/photos/:photo", async (c) => {
+  const id = c.req.param("id");
+  const photo = c.req.param("photo");
+  if (!SESSION_ID_RE.test(id) || !PHOTO_ID_RE.test(photo)) return c.json({ error: "not found" }, 404);
+  const key = c.req.query("thumb") !== undefined ? `${id}/${photo}.t` : `${id}/${photo}`;
+  const obj = await c.env.PHOTOS.get(key);
+  if (!obj) return c.json({ error: "not found" }, 404);
+  const headers = new Headers();
+  obj.writeHttpMetadata(headers);
+  headers.set("ETag", obj.httpEtag);
+  // Private: a removed photo should not live on in shared caches.
+  headers.set("Cache-Control", "private, max-age=86400");
+  headers.set("X-Content-Type-Options", "nosniff");
+  return new Response(obj.body, { headers });
 });
 
 app.all("/api/*", (c) => c.json({ error: "not found" }, 404));

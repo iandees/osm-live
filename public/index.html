@@ -69,7 +69,12 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span>Clear all</span>
       </button>
-      <span class="tool-sep" aria-hidden="true"></span>
+      <span class="tool-sep field-sep" aria-hidden="true"></span>
+      <button class="tool" id="photo-btn" type="button" title="Take a photo and pin it to the map">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l1.6-2.4h6.8L17 7h3a1.5 1.5 0 0 1 1.5 1.5v10A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-10A1.5 1.5 0 0 1 4 7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="13.2" r="3.6" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+        <span>Photo</span>
+      </button>
+      <input type="file" id="photo-input" accept="image/*" capture="environment" hidden />
       <button class="tool" id="share-location" type="button" aria-pressed="false" title="Share your live location with everyone in the session" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.6" fill="currentColor"/><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 1.5v3.5M12 19v3.5M1.5 12H5M19 12h3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         <span>Location</span>
@@ -123,6 +128,34 @@
       <button class="btn btn-primary btn-small" type="submit">Drop</button>
       <button class="btn btn-small" type="button" id="pin-cancel">Cancel</button>
     </form>
+
+    <dialog id="photo-compose" class="dialog photo-dialog">
+      <form method="dialog" id="photo-form">
+        <h2>Post a photo</h2>
+        <img id="photo-preview" alt="The photo to post" />
+        <label for="photo-caption">Caption</label>
+        <input id="photo-caption" maxlength="280" placeholder="What's this? (optional)" autocomplete="off" />
+        <p class="photo-where" id="photo-where"></p>
+        <div class="dialog-actions">
+          <button class="btn" type="button" id="photo-cancel">Cancel</button>
+          <button class="btn btn-primary" type="submit" id="photo-post">Post</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="photo-view" class="dialog photo-view">
+      <img id="photo-full" alt="" />
+      <div class="photo-meta">
+        <div>
+          <div class="photo-who"><span class="swatch" id="photo-swatch"></span><strong id="photo-author"></strong> <span class="msg-time" id="photo-time"></span></div>
+          <div class="photo-caption" id="photo-text"></div>
+        </div>
+        <div class="photo-actions">
+          <button class="btn btn-small" type="button" id="photo-delete" hidden>Delete</button>
+          <button class="btn btn-small" type="button" id="photo-close">Close</button>
+        </div>
+      </div>
+    </dialog>
 
     <div class="toast" id="toast" role="status" hidden></div>
   </body>

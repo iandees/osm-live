@@ -27,8 +27,9 @@ The wire protocol is in [PROTOCOL.md](PROTOCOL.md).
 Per session, in the Durable Object's SQLite: `meta` (id, title, createdAt,
 SHA-256 of the host token), `peers` (SHA-256 of each client's key → public id
 `p1`, `p2`…, name, colour, client, editor, host, osmUser), `edits` (one row
-per peer and element key), `drawings`, and `chat` (latest 500; the latest 200
-go in `welcome`). Cursors, views and shared device locations live only in
+per peer and element key), `drawings`, `chat` (latest 500; the latest 200
+go in `welcome`) and `photos` (records; the images and thumbnails are in R2
+at `<session id>/<photo id>` and `<session id>/<photo id>.t`). Cursors, views and shared device locations live only in
 each socket's attachment, so they survive hibernation and go when the socket
 does; selections are in memory only.
 
@@ -63,7 +64,15 @@ with `wrangler types` first.
 
     npx wrangler deploy
 
-No secrets or other resources are needed. The Worker is served at its
+Photos go in the R2 bucket `osm-live-photos` (binding `PHOTOS`), which has
+to exist before the first deploy. The app deletes photos after 7 days and
+with their session; a lifecycle rule on the bucket catches anything it
+misses:
+
+    npx wrangler r2 bucket create osm-live-photos
+    npx wrangler r2 bucket lifecycle add osm-live-photos expire-photos --expire-days 8 --force
+
+No secrets are needed. The Worker is served at its
 `workers.dev` URL until a custom domain is added to `wrangler.jsonc`
 (`"routes": [{ "pattern": "live.example.org", "custom_domain": true }]`).
 `viewUrl` and `wsUrl` are built from the request's origin, so they follow

@@ -95,6 +95,21 @@ async function join(id: string, name: string, opts: Msg = {}): Promise<{ c: Clie
   return { c, welcome };
 }
 
+// Not real images, but with the right first bytes.
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 5, 6, 7, 8]);
+const THUMB = new Uint8Array([0xff, 0xd8, 0xff, 0xdb, 9, 9]);
+
+async function postPhoto(id: string, k: string, over: { photo?: File; at?: string; caption?: string } = {}) {
+  const form = new FormData();
+  form.set("photo", over.photo ?? new File([JPEG], "p.jpg", { type: "image/jpeg" }));
+  form.set("thumb", new File([THUMB], "t.jpg", { type: "image/jpeg" }));
+  form.set("at", over.at ?? "-93.27,44.98");
+  form.set("w", "4");
+  form.set("h", "3");
+  if (over.caption !== undefined) form.set("caption", over.caption);
+  return fetchApi(`/api/sessions/${id}/photos`, { method: "POST", headers: { "X-Live-Key": k }, body: form });
+}
+
 const building = (k: string, s = "created") => ({
   k,
   s,
@@ -409,6 +424,74 @@ describe("WebSocket protocol", () => {
     a.send({ t: "chat", text: "ok", at: null });
     await a.next("chat");
     a.close();
+  });
+
+  it("takes photos from people in the session, shows them to everyone, and deletes them", async () => {
+    const s = await createSession();
+    const { c: host } = await join(s.id, "ann", { hostToken: s.hostToken });
+    const { c: phone } = await join(s.id, "pat", { editor: false, client: "web" });
+    const { c: other } = await join(s.id, "bob", { editor: false, client: "web" });
+
+    // Not in the session: refused.
+    const stranger = await postPhoto(s.id, key("nobody"));
+    expect(stranger.status).toBe(403);
+    // Not an image.
+    const fake = await postPhoto(s.id, key("pat"), { photo: new File(["<html>"], "x.jpg", { type: "image/jpeg" }) });
+    expect(fake.status).toBe(415);
+    expect((await postPhoto(s.id, key("pat"), { at: "200,0" })).status).toBe(400);
+    expect((await postPhoto(s.id, key("pat"), { caption: "x".repeat(281) })).status).toBe(400);
+
+    const res = await postPhoto(s.id, key("pat"), { caption: " Collapsed  bridge " });
+    expect(res.status).toBe(201);
+    const photo = await res.json<Msg>();
+    expect(photo).toMatchObject({ from: "p2", at: [-93.27, 44.98], caption: "Collapsed  bridge", w: 4, h: 3 });
+    expect(photo.id).toMatch(/^ph[0-9a-z]{14}$/);
+    expect((await host.next("photo.add")).photo).toEqual(photo);
+    expect((await phone.next("photo.add")).photo).toEqual(photo);
+
+    const full = await fetchApi(`/api/sessions/${s.id}/photos/${photo.id}`);
+    expect(full.status).toBe(200);
+    expect(full.headers.get("Content-Type")).toBe("image/jpeg");
+    expect(new Uint8Array(await full.arrayBuffer())).toEqual(JPEG);
+    const small = await fetchApi(`/api/sessions/${s.id}/photos/${photo.id}?thumb`);
+    expect(new Uint8Array(await small.arrayBuffer())).toEqual(THUMB);
+
+    const { c: late, welcome } = await join(s.id, "cat");
+    expect(welcome.photos).toEqual([photo]);
+
+    // Only its poster or the host may remove it.
+    other.send({ t: "photo.remove", id: photo.id });
+    expect((await other.next("error")).code).toBe("forbidden");
+    phone.send({ t: "photo.remove", id: photo.id });
+    expect(await host.next("photo.remove")).toEqual({ t: "photo.remove", id: photo.id, from: "p2" });
+    await new Promise((r) => setTimeout(r, 50));
+    expect((await fetchApi(`/api/sessions/${s.id}/photos/${photo.id}`)).status).toBe(404);
+
+    // Ending the session deletes the rest.
+    const second = await (await postPhoto(s.id, key("pat"))).json<Msg>();
+    const ended = await fetchApi(`/api/sessions/${s.id}`, { method: "DELETE", headers: { Authorization: `Bearer ${s.hostToken}` } });
+    expect(ended.status).toBe(204);
+    expect((await env.PHOTOS.list({ prefix: `${s.id}/` })).objects).toEqual([]);
+    expect((await fetchApi(`/api/sessions/${s.id}/photos/${second.id}`)).status).toBe(404);
+    for (const c of [host, phone, other, late]) c.close();
+  });
+
+  it("drops photos past their time", async () => {
+    const s = await createSession();
+    const { c: a } = await join(s.id, "ann");
+    const photo = await (await postPhoto(s.id, key("ann"))).json<Msg>();
+    await a.next("photo.add");
+    await runInDurableObject(env.SESSIONS.getByName(s.id), async (_obj, state) => {
+      state.storage.sql.exec("UPDATE photos SET ts = ?", Date.now() - 8 * 24 * 3600 * 1000);
+    });
+    const { c: b, welcome } = await join(s.id, "bob");
+    expect(welcome.photos).toEqual([]);
+    // The next upload clears it out for good.
+    await postPhoto(s.id, key("ann"));
+    expect(await a.next("photo.remove")).toEqual({ t: "photo.remove", id: photo.id, from: null });
+    expect((await fetchApi(`/api/sessions/${s.id}/photos/${photo.id}`)).status).toBe(404);
+    a.close();
+    b.close();
   });
 
   it("lets the host end the session", async () => {

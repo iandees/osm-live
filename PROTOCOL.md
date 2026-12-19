@@ -70,6 +70,7 @@ The server answers with `welcome`, which is the whole current state:
  "views": {"p1": View},
  "selections": {"p1": ["w12"]},
  "locations": {"p4": Location},  // others sharing their device's location
+ "photos": [Photo],              // photos pinned to the map, oldest first
  "now": 1734600000000}           // the server's clock, ms, for aging chat
 ```
 
@@ -185,6 +186,47 @@ any and may send `{"t":"draw.clear","mine":false}` to clear everything. A
 an id of your own replaces that drawing. At
 most 2,000 drawings per session.
 
+### Photos
+
+Photos from the field (the web viewer's **Photo** button opens a phone's
+camera), pinned to the map for everyone. They are posted over HTTP, not the
+socket:
+
+```
+POST /api/sessions/:id/photos
+X-Live-Key: <the key this client sent in hello>
+Content-Type: multipart/form-data
+
+photo    the image: JPEG, WebP or PNG, ≤ 8 MiB
+thumb    a small JPEG of it, ≤ 512 KiB (the viewer sends 240 px on the long side)
+at       "lon,lat" where it goes on the map
+w, h     the photo's size in pixels
+caption  optional, ≤ 280 chars
+```
+
+`X-Live-Key` proves the poster is in the session (`403` if its key never
+said hello there). Answers `201 Photo`, and everyone in the session gets
+`{"t":"photo.add","photo":Photo}`. Files whose first bytes are not the
+image they claim to be are refused (`415`). At most 300 photos per session.
+
+```json
+Photo = {"id": "ph0a1b2c3d4e5f6g", "from": "p3", "ts": 1734600000000,
+         "at": [lon, lat], "caption": "…" | null, "w": 2048, "h": 1536}
+```
+
+The image is at `GET /api/sessions/:id/photos/:photo`, and its thumbnail at
+the same URL with `?thumb`. `welcome` has `"photos": [Photo]`, oldest first.
+
+| Client sends | Everyone (sender included) gets |
+|---|---|
+| `{"t":"photo.remove","id":"ph…"}` | `{"t":"photo.remove","id":"ph…","from":"p3"}` |
+
+Only the poster or the host may remove a photo. Photos are deleted 7 days
+after they are posted (then `"from": null`), and with the rest of the
+session when it ends or expires. The viewer re-encodes photos before
+posting, so their metadata (the camera's GPS tags included) is never
+uploaded.
+
 ### Server messages
 
 - `{"t":"error","code":"too_big"|"bad_message"|"forbidden"|"limit","message":"…"}`
@@ -210,7 +252,8 @@ GET http://127.0.0.1:8111/join_live_session?url=<session link, URL-encoded>
 - `/version` lists `join_live_session` among the commands, so a page can
   tell whether the running editor supports it.
 
-The web viewer's "Join in my editor" button sends this request.
+The web viewer's "Join in my editor" button sends this request. It is
+shown only on desktops: phones and tablets have no editor listening there.
 
 ## Writing a client
 
@@ -232,5 +275,6 @@ and [`src/live_session_ui.rs`](https://github.com/iandees/osm-gpui/blob/main/src
 4. Send `cursor` from the map's mouse-motion listener and `view` when the
    map view settles.
 5. Draw the other peers' cursors, edit features, drawings, shared
-   locations and pinned chat (only for its two minutes on the map) in a
-   `Layer` of its own, never in the `OsmDataLayer`.
+   locations, photo pins (open the photo on click) and pinned chat (only
+   for its two minutes on the map) in a `Layer` of its own, never in the
+   `OsmDataLayer`.
