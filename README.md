@@ -32,7 +32,14 @@ removes it a day later.
     npm install
     npm test            # vitest in workerd (@cloudflare/vitest-plugin)
     npm run typecheck
-    npx wrangler dev    # http://localhost:8787
+    npm run dev         # http://localhost:8787
+
+`npm run dev` passes `--infer-origin-from-routes=false`: without it, the
+`live.mapki.com` route makes local sessions hand out `live.mapki.com` links.
+Point osm-gpui at the local server with
+`OSM_GPUI_LIVE_SERVER=http://127.0.0.1:8787`.
+
+Deploy with `npx wrangler deploy` (served at `live.mapki.com`).
 
 Then start a session and open the viewer:
 

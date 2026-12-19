@@ -1168,6 +1168,24 @@ document.addEventListener("keydown", (e) => {
 
 // ------------------------------------------------------------------ name, link, start
 
+// Join from a desktop editor through its Remote Control port (osm-gpui, or
+// JOSM with the live-session plugin): the same port "Edit in JOSM" links
+// use. The editor asks its user before joining, so the request may take as
+// long as they do to answer; nothing listening fails at once.
+$("join-editor").addEventListener("click", async () => {
+  const link = `${location.origin}/s/${SESSION_ID}`;
+  const rc = `http://127.0.0.1:8111/join_live_session?url=${encodeURIComponent(link)}`;
+  toast("Asking your editor to join… check it for a prompt", 5000);
+  try {
+    await fetch(rc, { mode: "no-cors" });
+  } catch {
+    toast(
+      "No editor answered on port 8111. Start osm-gpui (or JOSM) with Remote Control on, or copy the link and use Join Live Session there.",
+      9000,
+    );
+  }
+});
+
 $("copy-link").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(`${location.origin}/s/${SESSION_ID}`);

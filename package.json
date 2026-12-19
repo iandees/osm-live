@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev --infer-origin-from-routes=false",
     "deploy": "wrangler deploy",
     "test": "vitest run",
     "typecheck": "wrangler types >/dev/null && tsc --noEmit && tsc --noEmit -p test",
