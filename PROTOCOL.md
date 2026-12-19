@@ -1,0 +1,236 @@
+# Live session protocol
+
+A live session lets other people watch a mapper work, in real time: their
+pointer, the edits they have not uploaded yet, chat, and sketches drawn on
+the map. Anyone with the link can watch in a browser; other mappers can join
+from [osm-gpui](https://github.com/iandees/osm-gpui) or JOSM (the [josm-live-session](https://github.com/iandees/josm-live-session)
+plugin) and are seen the same way.
+
+Everything shared is **visual only**. A mapper's edits stay in their own
+data layer; what others see is a drawing of them. Nothing from a session is
+ever written into anyone's OSM data, and nothing is uploaded to OSM by it.
+
+The server is this repository (Hono on Cloudflare Workers, one Durable
+Object per session). It also serves the web viewer at `/s/<session id>`.
+
+## HTTP
+
+| Method | Path | |
+|---|---|---|
+| `POST` | `/api/sessions` | Create a session. Body (optional): `{"title": "..."}`. Returns `201 {"id", "hostToken", "viewUrl", "wsUrl"}`. |
+| `GET` | `/api/sessions/:id` | `200 {"id", "title", "createdAt", "ended", "peers": [Peer]}`, or `404`. |
+| `DELETE` | `/api/sessions/:id` | End the session. Needs `Authorization: Bearer <hostToken>`. Everyone connected gets `session.end`; stored state is deleted. |
+| `GET` | `/api/sessions/:id/ws` | WebSocket upgrade. `404` for a session that was never created or has ended. |
+| `GET` | `/s/:id` | The web viewer. |
+
+Session ids are 16 characters of `[0-9a-z]` (about 80 bits), so the link is
+the capability: whoever has it can watch and take part. The `hostToken` is
+only needed to end the session or to remove other people's drawings.
+
+A session that nobody has connected to for 24 hours is deleted. An ended
+session leaves a tombstone for 24 hours, so `GET` can answer `"ended": true`.
+
+## WebSocket
+
+Text frames, one JSON object each, with a `t` (type) field. Coordinates are
+always `[lon, lat]` in WGS84, as in GeoJSON. The literal text frame `ping` is
+answered with `pong` (without waking the session), for keep-alives.
+
+### Joining
+
+The first frame a client sends must be `hello`; anything else first closes
+the socket with code 4000.
+
+```json
+{"t": "hello",
+ "name": "ian",                 // display name, 1–40 chars
+ "client": "osm-gpui/0.23.0",   // software: "osm-gpui/..", "josm/..", "web"
+ "key": "b3c1…",                // the client's secret, 16–64 chars, see below
+ "editor": true,                // true for a mapping editor, false for a watcher
+ "hostToken": "…",              // optional: proves this is the host
+ "osmUser": {"id": 1234, "name": "iandees"}}  // optional, self-reported
+```
+
+`key` is a random secret the client makes once per session and keeps for
+reconnects. The server maps it to a public peer id, so a client that
+reconnects (after sleep, a network change…) gets its own identity, colour
+and stored edits back. The key is never sent to anyone else.
+
+The server answers with `welcome`, which is the whole current state:
+
+```json
+{"t": "welcome",
+ "self": "p3",                   // your peer id
+ "session": {"id": "…", "title": "…", "createdAt": 1734600000000},
+ "peers": [Peer],                // everyone, online or not, you included
+ "edits": {"p1": [EditFeature], "p3": [...]},
+ "drawings": [Drawing],
+ "chat": [ChatMessage],          // the latest 200, oldest first
+ "cursors": {"p1": [-93.26, 44.98]},
+ "views": {"p1": View},
+ "selections": {"p1": ["w12"]},
+ "locations": {"p4": Location},  // others sharing their device's location
+ "now": 1734600000000}           // the server's clock, ms, for aging chat
+```
+
+```json
+Peer = {"id": "p1", "name": "ian", "color": "#e6194b",
+        "client": "osm-gpui/0.23.0", "editor": true, "host": true,
+        "online": true, "osmUser": {"id": 1234, "name": "iandees"} | null}
+
+View = {"bbox": [west, south, east, north], "zoom": 17.2}
+```
+
+### Presence
+
+| Client sends | Everyone else gets | |
+|---|---|---|
+| `{"t":"cursor","at":[lon,lat]}` | `{"t":"cursor","from":"p1","at":[lon,lat]}` | Pointer over the map. `"at": null` when it leaves the map. Send at most ~15 a second. |
+| `{"t":"view","view":View}` | `{"t":"view","from":"p1","view":View}` | The visible area, so others can follow. Send when it settles, at most ~4 a second. |
+| `{"t":"select","ids":["w12","n-3"]}` | `{"t":"select","from":"p1","ids":[...]}` | What the mapper has selected (element keys, below). |
+| `{"t":"rename","name":"…"}` | `{"t":"peer","peer":Peer}` | |
+| `{"t":"location","loc":Location}` | `{"t":"location","from":"p1","loc":Location}` | The device's own position, for someone out in the field with a phone. Only ever sent while the person has turned sharing on; `"loc": null` when they turn it off. Send at most one every ~2 seconds. |
+
+```json
+Location = {"at": [lon, lat], "acc": 12.5 | null}   // acc: accuracy in metres, 0–100000
+```
+
+Others joining or leaving: `{"t":"peer","peer":Peer}` (a new peer, or one
+whose `online`/`name` changed). A peer who disconnects stays in the list with
+`online: false`, and their unuploaded edits stay visible, until the session
+ends. Their cursor and shared location go with them: the server never
+stores a location, and clients drop it when the peer goes offline.
+
+### Edits
+
+Each editor publishes the set of its unuploaded changes as **edit
+features**: one per changed element, with enough geometry to draw it.
+
+```json
+EditFeature = {
+  "k": "w-3",                     // element key: n/w/r + OSM id (negative = new)
+  "s": "created" | "modified" | "deleted",
+  "tags": {"building": "yes"},
+  "g": Geometry | null            // GeoJSON geometry: Point for a node,
+                                  // LineString for a way (closed if the way is);
+                                  // null for relations
+}
+```
+
+What counts as an edit feature:
+
+- every created, modified and deleted node and way, deleted ones with the
+  geometry they had before deletion;
+- a way whose own record is unchanged but one of whose nodes moved is sent
+  as `modified`, with its new geometry, so the move shows;
+- an untagged node is only sent if it was created or moved on its own
+  (not as part of a way that is already sent), so vertices are not doubled;
+- created, modified and deleted relations, with `g: null` (watchers list
+  them; drawing them is left to the member ways).
+
+| Client sends | Everyone else gets | |
+|---|---|---|
+| `{"t":"edits.reset","features":[EditFeature]}` | same, plus `"from"` | Replace the whole set. Send after connecting, after an upload (usually `[]`), or whenever a patch would be bigger. |
+| `{"t":"edits.patch","put":[EditFeature],"del":["w-3"]}` | same, plus `"from"` | Change part of the set. `put` replaces by `k`. |
+| `{"t":"uploaded","changeset":123456,"count":42}` | same, plus `"from"` | Announce an upload (shown in chat). Follow it with an `edits.reset`. |
+
+Only peers that joined with `editor: true` may send `edits.*` and `uploaded`
+(others get `forbidden`). A `put` and a `del` of the same key in one patch: the
+`put` wins. Limits: 20,000 features per peer, 512 KiB per frame. A frame over a limit
+is refused with `error` and not applied.
+
+### Chat
+
+| Client sends | Everyone (sender included) gets |
+|---|---|
+| `{"t":"chat","text":"…","at":[lon,lat] \| null}` | `{"t":"chat","msg":ChatMessage}` |
+
+```json
+ChatMessage = {"id": "m17", "from": "p1", "ts": 1734600000000,
+               "text": "…", "at": [lon, lat] | null,
+               "kind": "chat" | "uploaded"}
+```
+
+`text` is 1–1000 chars of plain text, shown as text, never as HTML. A message
+with `at` is pinned to that place on the map for **two minutes** after its
+`ts` (by the server's clock: add `welcome.now` minus your own clock), then
+leaves the map; the chat list keeps it, and clicking it there shows it on
+the map again for another two minutes. The server adds an `"uploaded"`
+message when a peer announces an upload.
+
+### Drawing
+
+Sketches on the map for everyone to see: freehand strokes, arrows, and
+pins. They are never OSM data.
+
+```json
+Drawing = {"id": "d-p1-7",          // made by the client: "d-" + own peer id + "-" + counter
+           "from": "p1",            // set by the server
+           "kind": "stroke" | "arrow" | "pin",
+           "coords": [[lon,lat], ...],  // stroke: 2–2000 points; arrow: 2; pin: 1
+           "color": "#e6194b",
+           "width": 3,              // pixels, 1–20
+           "label": "…" | null}     // pins only, ≤ 200 chars
+```
+
+| Client sends | Everyone (sender included) gets |
+|---|---|
+| `{"t":"draw.add","drawing":Drawing}` | `{"t":"draw.add","drawing":Drawing}` |
+| `{"t":"draw.remove","id":"d-p1-7"}` | `{"t":"draw.remove","id":"d-p1-7","from":"p1"}` |
+| `{"t":"draw.clear","mine":true}` | `{"t":"draw.clear","from":"p1","mine":true}` |
+
+A peer may only remove their own drawings, except the host, who may remove
+any and may send `{"t":"draw.clear","mine":false}` to clear everything. A
+`draw.add` whose id is not `d-<own peer id>-<number>` is refused; one that reuses
+an id of your own replaces that drawing. At
+most 2,000 drawings per session.
+
+### Server messages
+
+- `{"t":"error","code":"too_big"|"bad_message"|"forbidden"|"limit","message":"…"}`
+  for a refused frame; the connection stays open.
+- `{"t":"session.end"}` when the host ends the session; the server then
+  closes every socket with code 4001.
+
+## Joining through Remote Control
+
+Editors join from a web page the same way "Edit in JOSM" links work: a
+request to the JOSM Remote Control port on the mapper's own machine.
+
+```
+GET http://127.0.0.1:8111/join_live_session?url=<session link, URL-encoded>
+```
+
+- `url` is the `https://…/s/<id>` link. As with `import`, it runs to the end
+  of the query, so it may also be sent unencoded as the last parameter.
+- Any web page can send this, and joining shares the mapper's pointer, view
+  and unsaved edits with a server, so the editor must ask first (in
+  osm-gpui it is the `join_live_session` permission, off by default).
+- An editor already in a session leaves it and joins the new one.
+- `/version` lists `join_live_session` among the commands, so a page can
+  tell whether the running editor supports it.
+
+The web viewer's "Join in my editor" button sends this request.
+
+## Writing a client
+
+The osm-gpui client is
+[`src/live_session.rs`](https://github.com/iandees/osm-gpui/blob/main/src/live_session.rs) (protocol and edit features)
+and [`src/live_session_ui.rs`](https://github.com/iandees/osm-gpui/blob/main/src/live_session_ui.rs) (the app side); the JOSM one is
+[josm-live-session](https://github.com/iandees/josm-live-session). A client needs to (in JOSM terms):
+
+1. `POST /api/sessions` to start one (or take a pasted `/s/<id>` link to
+   join), open the socket, and send `hello` with a `key` it keeps for the
+   session.
+2. Register a Remote Control handler for `join_live_session` (see "Joining
+   through Remote Control" above) with `RemoteControl.addRequestHandler`,
+   with its own permission that asks the user, so the viewer's "Join in my
+   editor" button works with JOSM too.
+3. Listen for `DataSet` changes and, throttled to a few a second, turn the
+   layer's modified/new/deleted primitives into `EditFeature`s, then send
+   the difference from what it last sent as `edits.patch`.
+4. Send `cursor` from the map's mouse-motion listener and `view` when the
+   map view settles.
+5. Draw the other peers' cursors, edit features, drawings, shared
+   locations and pinned chat (only for its two minutes on the map) in a
+   `Layer` of its own, never in the `OsmDataLayer`.

@@ -1,8 +1,17 @@
 # osm-live
 
-Cloudflare Worker for osm-gpui **live sessions**: other people can watch a
-mapper's pointer, unuploaded edits, chat and sketches in real time. The wire
-protocol is in [`docs/live-sessions.md`](../../docs/live-sessions.md).
+The relay server and web viewer for OpenStreetMap **live sessions**: other
+people can watch a mapper's pointer, unuploaded edits, chat and sketches in
+real time, like a shared whiteboard for mapathons. It runs as a Cloudflare
+Worker at [live.mapki.com](https://live.mapki.com).
+
+Editors that speak it:
+[osm-gpui](https://github.com/iandees/osm-gpui) (built in) and JOSM (the
+[josm-live-session](https://github.com/iandees/josm-live-session) plugin).
+Anyone else watches, chats, sketches and shares their phone's location from
+the web viewer at `/s/<session id>`.
+
+The wire protocol is in [PROTOCOL.md](PROTOCOL.md).
 
 - `src/index.ts`: Hono app, the HTTP API under `/api/*`.
 - `src/session.ts`: `LiveSession`, one Durable Object per session
@@ -19,8 +28,9 @@ Per session, in the Durable Object's SQLite: `meta` (id, title, createdAt,
 SHA-256 of the host token), `peers` (SHA-256 of each client's key → public id
 `p1`, `p2`…, name, colour, client, editor, host, osmUser), `edits` (one row
 per peer and element key), `drawings`, and `chat` (latest 500; the latest 200
-go in `welcome`). Cursors and views live in each socket's attachment, so they
-survive hibernation; selections are in memory only.
+go in `welcome`). Cursors, views and shared device locations live only in
+each socket's attachment, so they survive hibernation and go when the socket
+does; selections are in memory only.
 
 A DO alarm deletes everything 24 hours after the last socket goes away. Ending
 a session (`DELETE`) deletes everything at once but keeps a tombstone (id,
