@@ -12,14 +12,15 @@
 	"observability": {
 		"enabled": true
 	},
-	// The viewer is static; /s/<id> falls through to index.html.
-	// Only /api/* runs the Worker.
+	// index.html is the landing page. The Worker serves viewer.html for
+	// /s/<id> and handles /api/*.
 	"assets": {
 		"directory": "./public",
 		"binding": "ASSETS",
-		"not_found_handling": "single-page-application",
+		"not_found_handling": "404-page",
 		"run_worker_first": [
-			"/api/*"
+			"/api/*",
+			"/s/*"
 		]
 	},
 	// Photos people post. The bucket has a lifecycle rule that deletes

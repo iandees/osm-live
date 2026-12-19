@@ -17,10 +17,10 @@ The wire protocol is in [PROTOCOL.md](PROTOCOL.md).
 - `src/session.ts`: `LiveSession`, one Durable Object per session
   (`getByName(sessionId)`), WebSocket Hibernation API, SQLite storage.
 - `src/protocol.ts`: wire types, limits, and validation of every frame.
-- `public/`: the web viewer (`index.html`, `app.js`, `app.css`, MapLibre GL
-  from unpkg), served as static assets. `/s/<id>` falls through to
-  `index.html` (`not_found_handling: "single-page-application"`); only
-  `/api/*` runs the Worker (`run_worker_first`).
+- `public/`: static assets. `index.html` is the landing page at `/`;
+  `viewer.html` (with `app.js`, `app.css`, MapLibre GL from unpkg) is the web
+  viewer, which the Worker serves for `/s/<id>` (`run_worker_first` covers
+  `/api/*` and `/s/*`).
 
 ## Storage
 

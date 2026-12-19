@@ -160,6 +160,12 @@ app.get("/api/sessions/:id/photos/:photo", async (c) => {
 
 app.all("/api/*", (c) => c.json({ error: "not found" }, 404));
 
+// The viewer is one static page for every session id.
+app.get("/s/:id", async (c) => {
+  if (!c.env.ASSETS) return c.notFound();
+  return c.env.ASSETS.fetch(new Request(new URL("/viewer", c.req.url), { headers: c.req.raw.headers }));
+});
+
 // Only reached when assets did not answer (e.g. in tests without assets).
 app.get("*", async (c) => (c.env.ASSETS ? c.env.ASSETS.fetch(c.req.raw) : c.notFound()));
 

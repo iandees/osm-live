@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Live mapping session</title>
+    <meta name="robots" content="noindex" />
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css" crossorigin="anonymous" />
+    <link rel="stylesheet" href="/app.css" />
+    <script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js" crossorigin="anonymous"></script>
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <div id="map" aria-label="Map"></div>
+
+    <header class="topbar">
+      <div class="brand">
+        <span class="live-dot" aria-hidden="true"></span>
+        <div class="titles">
+          <h1 id="title">Live mapping session</h1>
+          <span class="subtitle" id="subtitle">Watching edits as they happen</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="conn" class="conn conn-connecting" role="status">Connecting…</span>
+        <button id="join-editor" class="btn" type="button" title="Map along: open this session in osm-gpui or JOSM (Remote Control must be on)">Join in my editor</button>
+        <button id="copy-link" class="btn" type="button" title="Copy the link to this session">Copy link</button>
+        <button id="me" class="btn btn-me" type="button" title="Change your name and colour">
+          <span class="swatch" id="me-swatch"></span><span id="me-name">You</span>
+        </button>
+        <button id="toggle-panel" class="btn btn-icon only-narrow" type="button" aria-controls="panel" aria-expanded="false" title="People and chat">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v11H8l-4 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+          <span class="badge" id="unread" hidden>0</span>
+        </button>
+      </div>
+    </header>
+
+    <nav class="toolbar" aria-label="Drawing tools">
+      <button class="tool active" data-tool="none" type="button" title="Move the map (Esc)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3 3h-2v6h6V9l3 3-3 3v-2h-6v6h2l-3 3-3-3h2v-6H5v2l-3-3 3-3v2h6V5H9z" fill="currentColor"/></svg>
+        <span>Move</span>
+      </button>
+      <button class="tool" data-tool="pen" type="button" title="Draw freehand (P)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21l3.5-1 12-12-2.5-2.5-12 12zM15 5l2.5 2.5 2-2a1.8 1.8 0 0 0-2.5-2.5z" fill="currentColor"/></svg>
+        <span>Pen</span>
+      </button>
+      <button class="tool" data-tool="arrow" type="button" title="Draw an arrow (A)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20L18 6M18 6h-8M18 6v8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Arrow</span>
+      </button>
+      <button class="tool" data-tool="pin" type="button" title="Drop a labelled pin (N)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a7 7 0 0 0-7 7c0 5 7 13 7 13s7-8 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z" fill="currentColor"/></svg>
+        <span>Pin</span>
+      </button>
+      <span class="tool-sep" aria-hidden="true"></span>
+      <button class="tool" id="undo" type="button" title="Undo my last drawing (Ctrl+Z)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Undo</span>
+      </button>
+      <button class="tool" id="clear-mine" type="button" title="Remove all my drawings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Clear mine</span>
+      </button>
+      <button class="tool host-only" id="clear-all" type="button" title="Remove everyone's drawings (host)" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Clear all</span>
+      </button>
+      <span class="tool-sep field-sep" aria-hidden="true"></span>
+      <button class="tool" id="photo-btn" type="button" title="Take a photo and pin it to the map">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l1.6-2.4h6.8L17 7h3a1.5 1.5 0 0 1 1.5 1.5v10A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-10A1.5 1.5 0 0 1 4 7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="13.2" r="3.6" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+        <span>Photo</span>
+      </button>
+      <input type="file" id="photo-input" accept="image/*" capture="environment" hidden />
+      <button class="tool" id="share-location" type="button" aria-pressed="false" title="Share your live location with everyone in the session" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.6" fill="currentColor"/><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 1.5v3.5M12 19v3.5M1.5 12H5M19 12h3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <span>Location</span>
+      </button>
+    </nav>
+
+    <aside class="panel" id="panel" aria-label="People and chat">
+      <section class="people">
+        <h2>People <span class="count" id="people-count"></span></h2>
+        <ul id="people" class="people-list"></ul>
+      </section>
+      <section class="chat">
+        <h2>Chat</h2>
+        <ol id="messages" class="messages" aria-live="polite"></ol>
+        <form id="chat-form" class="chat-form" autocomplete="off">
+          <button type="button" id="pin-toggle" class="btn btn-icon pin-toggle" aria-pressed="false" title="Pin the next message to the map (click the map to choose where, or it goes at the centre)">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 2a7 7 0 0 0-7 7c0 5 7 13 7 13s7-8 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z" fill="currentColor"/></svg>
+          </button>
+          <input id="chat-input" type="text" maxlength="1000" placeholder="Say something…" aria-label="Chat message" />
+          <button type="submit" class="btn btn-primary">Send</button>
+        </form>
+        <div class="pin-hint" id="pin-hint" hidden>Pinned to the map centre — or click the map to choose a spot.</div>
+      </section>
+    </aside>
+
+    <div class="follow-banner" id="follow-banner" hidden>
+      <span class="swatch" id="follow-swatch"></span>
+      <span>Following <strong id="follow-name"></strong></span>
+      <button type="button" class="btn btn-small" id="unfollow">Stop</button>
+    </div>
+
+    <dialog id="name-dialog" class="dialog">
+      <form method="dialog" id="name-form">
+        <h2 id="name-title">Join the live session</h2>
+        <p id="name-intro">Pick a name so others know who you are. You can see the mapper's work as it happens, chat, and sketch on the map. Nothing you do here changes OpenStreetMap.</p>
+        <label for="name-input">Your name</label>
+        <input id="name-input" maxlength="40" required autocomplete="nickname" />
+        <fieldset class="color-pick">
+          <legend>Your colour <span class="hint">for your pointer, sketches and photos</span></legend>
+          <div class="swatches" id="swatches"></div>
+        </fieldset>
+        <div class="dialog-actions"><button class="btn btn-primary" value="ok" id="name-ok">Join</button></div>
+      </form>
+    </dialog>
+
+    <div class="overlay" id="overlay" hidden>
+      <div class="overlay-card">
+        <h2 id="overlay-title"></h2>
+        <p id="overlay-text"></p>
+      </div>
+    </div>
+
+    <form class="pin-form" id="pin-form" hidden>
+      <input id="pin-label" maxlength="200" placeholder="Label (optional)" aria-label="Pin label" />
+      <button class="btn btn-primary btn-small" type="submit">Drop</button>
+      <button class="btn btn-small" type="button" id="pin-cancel">Cancel</button>
+    </form>
+
+    <dialog id="photo-compose" class="dialog photo-dialog">
+      <form method="dialog" id="photo-form">
+        <h2>Post a photo</h2>
+        <img id="photo-preview" alt="The photo to post" />
+        <label for="photo-caption">Caption</label>
+        <input id="photo-caption" maxlength="280" placeholder="What's this? (optional)" autocomplete="off" />
+        <p class="photo-where" id="photo-where"></p>
+        <div class="dialog-actions">
+          <button class="btn" type="button" id="photo-cancel">Cancel</button>
+          <button class="btn btn-primary" type="submit" id="photo-post">Post</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="photo-view" class="dialog photo-view">
+      <img id="photo-full" alt="" />
+      <div class="photo-meta">
+        <div>
+          <div class="photo-who"><span class="swatch" id="photo-swatch"></span><strong id="photo-author"></strong> <span class="msg-time" id="photo-time"></span></div>
+          <div class="photo-caption" id="photo-text"></div>
+        </div>
+        <div class="photo-actions">
+          <button class="btn btn-small" type="button" id="photo-delete" hidden>Delete</button>
+          <button class="btn btn-small" type="button" id="photo-close">Close</button>
+        </div>
+      </div>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" hidden></div>
+  </body>
+</html>
