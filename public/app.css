@@ -74,6 +74,8 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
 .tool svg { width: 22px; height: 22px; }
 .tool:hover { background: var(--bg-soft); color: var(--ink); }
 .tool.active { background: var(--ink); color: #fff; }
+.tool.sharing { background: var(--ok); color: #fff; }
+.tool[hidden] { display: none; }
 .tool-sep { height: 1px; background: var(--line); margin: 4px 6px; }
 .color-tool input { width: 24px; height: 24px; border: 0; padding: 0; background: none; cursor: pointer; border-radius: 50%; }
 .color-tool input::-webkit-color-swatch-wrapper { padding: 0; }
@@ -103,6 +105,8 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
 .tag-host { background: #fff1d6; color: #8a5a00; }
 .tag-you { background: #e7efff; color: var(--accent); }
 .follow-btn { flex: none; }
+.locate-btn { flex: none; width: 30px; padding: 0; color: var(--accent); }
+.locate-btn svg { width: 15px; height: 15px; }
 .follow-btn[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
 
 .chat { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -144,6 +148,18 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
 .chat-pin-stem { width: 2px; height: 10px; }
 .chat-pin-dot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); }
 .chat-pin.flash .chat-pin-bubble { animation: flash 1.2s ease 2; }
+/* Fades out over its last seconds on the map; snaps back if shown again. */
+.chat-pin.fading { opacity: 0.15; transition: opacity 8s linear; }
+
+.loc { position: relative; width: 18px; height: 18px; pointer-events: none; }
+.loc-dot { position: absolute; inset: 0; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); }
+.loc-pulse { position: absolute; inset: 0; border-radius: 50%; opacity: 0.45; animation: loc-pulse 2s ease-out infinite; }
+@keyframes loc-pulse { to { transform: scale(3); opacity: 0; } }
+.loc-label {
+  position: absolute; left: 22px; top: -1px; padding: 1px 7px; border-radius: 6px; color: #fff; font-size: 12px; font-weight: 700;
+  white-space: nowrap; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+@media (prefers-reduced-motion: reduce) { .loc-pulse { animation: none; } }
 @keyframes flash { 50% { transform: scale(1.08); } }
 
 .draw-pin { display: flex; flex-direction: column; align-items: center; pointer-events: none; }

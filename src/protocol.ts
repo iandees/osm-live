@@ -26,6 +26,13 @@ export interface View {
   zoom: number;
 }
 
+/** Where a peer's device is, shared on purpose (e.g. a phone in the field). */
+export interface Location {
+  at: LonLat;
+  /** Horizontal accuracy in metres, if the device knows it. */
+  acc: number | null;
+}
+
 export interface OsmUser {
   id: number;
   name: string;
@@ -133,6 +140,20 @@ function parseLonLats(v: unknown, min: number, max: number): LonLat[] | null {
 export function parseOptionalLonLat(v: unknown): LonLat | null | undefined {
   if (v === null || v === undefined) return null;
   return parseLonLat(v) ?? undefined;
+}
+
+/** `null` (stopped sharing), or a location. `undefined` means invalid. */
+export function parseLocation(v: unknown): Location | null | undefined {
+  if (v === null || v === undefined) return null;
+  if (!isObject(v)) return undefined;
+  const at = parseLonLat(v.at);
+  if (!at) return undefined;
+  let acc: number | null = null;
+  if (v.acc !== undefined && v.acc !== null) {
+    if (typeof v.acc !== "number" || !Number.isFinite(v.acc) || v.acc < 0 || v.acc > 100_000) return undefined;
+    acc = Math.round(v.acc * 10) / 10;
+  }
+  return { at, acc };
 }
 
 export function parseView(v: unknown): View | null {

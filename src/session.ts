@@ -8,12 +8,14 @@ import {
   parseDrawing,
   parseFeatures,
   parseHello,
+  parseLocation,
   parseName,
   parseOptionalLonLat,
   parseView,
   type ChatMessage,
   type Drawing,
   type EditFeature,
+  type Location,
   type LonLat,
   type OsmUser,
   type Peer,
@@ -35,6 +37,8 @@ interface Attachment {
   peer?: string;
   cursor?: LonLat | null;
   view?: View | null;
+  /** Only ever kept here, never stored: it goes when the socket does. */
+  location?: Location | null;
 }
 
 interface PeerRow {
@@ -342,17 +346,21 @@ export class LiveSession extends DurableObject<Env> {
       .map((r) => JSON.parse(r.json) as ChatMessage);
     const cursors: Record<string, LonLat> = {};
     const views: Record<string, View> = {};
+    const locations: Record<string, Location> = {};
     for (const ws of this.liveSockets()) {
       const a = this.attachment(ws);
       if (!a.peer || a.peer === self) continue;
       if (a.cursor) cursors[a.peer] = a.cursor;
       if (a.view) views[a.peer] = a.view;
+      if (a.location) locations[a.peer] = a.location;
     }
     const selections: Record<string, string[]> = {};
     for (const [p, ids] of this.selections) if (p !== self && ids.length) selections[p] = ids;
     return {
       t: "welcome",
       self,
+      // The server's clock, so clients can age chat by its `ts`.
+      now: Date.now(),
       session: this.sessionInfo(),
       peers: this.peers(),
       edits,
@@ -361,6 +369,7 @@ export class LiveSession extends DurableObject<Env> {
       cursors,
       views,
       selections,
+      locations,
     };
   }
 
@@ -379,6 +388,12 @@ export class LiveSession extends DurableObject<Env> {
         if (!view) return this.error(ws, "bad_message", "view must be {bbox: [w,s,e,n], zoom}");
         this.setAttachment(ws, { ...att, view });
         return this.broadcast({ t: "view", from, view }, ws);
+      }
+      case "location": {
+        const loc = parseLocation(m.loc);
+        if (loc === undefined) return this.error(ws, "bad_message", "location.loc must be {at: [lon, lat], acc} or null");
+        this.setAttachment(ws, { ...att, location: loc });
+        return this.broadcast({ t: "location", from, loc }, ws);
       }
       case "select": {
         const ids = m.ids;

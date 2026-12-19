@@ -229,6 +229,38 @@ describe("WebSocket protocol", () => {
     late.close();
   });
 
+  it("relays shared locations, and forgets them when the sharer leaves", async () => {
+    const s = await createSession();
+    const { c: a } = await join(s.id, "ann", { editor: false, client: "web" });
+    const { c: b, welcome: wb } = await join(s.id, "bob");
+    expect(wb.locations).toEqual({});
+    expect(typeof wb.now).toBe("number");
+
+    a.send({ t: "location", loc: { at: [-93.27, 44.98], acc: 12.34 } });
+    expect(await b.next("location")).toEqual({ t: "location", from: "p1", loc: { at: [-93.27, 44.98], acc: 12.3 } });
+    expect(await a.none("location")).toBe(true); // not echoed
+
+    a.send({ t: "location", loc: { at: [-93.271, 44.981] } });
+    expect((await b.next("location")).loc).toEqual({ at: [-93.271, 44.981], acc: null });
+    const { c: late, welcome: wl } = await join(s.id, "cat");
+    expect(wl.locations).toEqual({ p1: { at: [-93.271, 44.981], acc: null } });
+
+    a.send({ t: "location", loc: { at: [200, 0] } });
+    expect((await a.next("error")).code).toBe("bad_message");
+    a.send({ t: "location", loc: { at: [0, 0], acc: -1 } });
+    expect((await a.next("error")).code).toBe("bad_message");
+
+    a.send({ t: "location", loc: null });
+    expect((await b.next("location")).loc).toBeNull();
+    a.send({ t: "location", loc: { at: [-93.27, 44.98], acc: 5 } });
+    await b.next("location");
+    a.close();
+    await b.next("peer", (m) => m.peer.id === "p1" && !m.peer.online);
+    const { c: later, welcome: w2 } = await join(s.id, "dan");
+    expect(w2.locations).toEqual({});
+    for (const c of [b, late, later]) c.close();
+  });
+
   it("stores edits and shows them to a late joiner", async () => {
     const s = await createSession();
     const { c: a } = await join(s.id, "ann");

@@ -11,6 +11,10 @@ const CURSOR_MS = 66; // ~15 a second
 const VIEW_MS = 250; // ~4 a second
 const DELETED_COLOR = "#d1312b";
 const MAX_PINNED_CHAT = 25;
+// Messages pinned to the map leave it after this; the chat list keeps them.
+const CHAT_ON_MAP_MS = 2 * 60 * 1000;
+const CHAT_FADE_MS = 10 * 1000;
+const LOCATION_MS = 2000; // at most one location update this often
 
 // ------------------------------------------------------------------ state
 
@@ -24,6 +28,11 @@ const state = {
   cursors: new Map(), // peer id -> { target, cur, marker, el }
   views: new Map(), // peer id -> View
   selections: new Map(), // peer id -> [element keys]
+  locations: new Map(), // peer id -> { at, acc }, others only
+  myLocation: null, // { at, acc } while sharing and fixed
+  sharingLocation: false,
+  clockOffset: 0, // server clock minus ours, from welcome.now
+  chatShownUntil: new Map(), // message id -> server ms, for pins shown again on request
   following: null,
   fitted: false,
   ended: false,
@@ -42,6 +51,7 @@ let keepAliveTimer = null;
 let everWelcomed = false;
 
 const me = () => state.peers.get(state.self);
+const serverNow = () => Date.now() + state.clockOffset;
 const peerColor = (id) => state.peers.get(id)?.color || "#888888";
 const peerName = (id) => state.peers.get(id)?.name || "someone";
 
@@ -182,7 +192,7 @@ map.on("load", () => {
     { sdf: true },
   );
 
-  for (const id of ["edits", "selection", "drawings", "draft"]) map.addSource(id, { type: "geojson", data: empty() });
+  for (const id of ["edits", "selection", "drawings", "draft", "accuracy"]) map.addSource(id, { type: "geojson", data: empty() });
 
   const role = (r) => ["==", ["get", "role"], r];
   const st = (s) => ["==", ["get", "s"], s];
@@ -218,10 +228,14 @@ map.on("load", () => {
 
   map.addLayer({ id: "draft-line", type: "line", source: "draft", paint: { "line-color": color, "line-width": ["get", "width"], "line-opacity": 0.7 }, layout: { "line-join": "round", "line-cap": "round" } });
 
+  map.addLayer({ id: "accuracy-fill", type: "fill", source: "accuracy", paint: { "fill-color": color, "fill-opacity": 0.1 } });
+  map.addLayer({ id: "accuracy-line", type: "line", source: "accuracy", paint: { "line-color": color, "line-width": 1, "line-opacity": 0.45 } });
+
   applyPadding();
   renderEdits();
   renderDrawings();
   renderSelections();
+  renderLocations();
 });
 
 function setData(source, data) {
@@ -436,6 +450,170 @@ function animateCursors() {
   requestAnimationFrame(step);
 }
 
+// ------------------------------------------------------------------ locations
+
+const locMarkers = new Map(); // peer id -> { marker, label, color }
+
+/** A ring of `m` metres around `at`, close enough at mapping scales. */
+function accuracyRing(at, m) {
+  const [lon, lat] = at;
+  const dLat = m / 111320;
+  const dLon = m / (111320 * Math.max(0.01, Math.cos((lat * Math.PI) / 180)));
+  const ring = [];
+  for (let i = 0; i <= 48; i++) {
+    const a = (i / 48) * 2 * Math.PI;
+    ring.push([lon + dLon * Math.cos(a), lat + dLat * Math.sin(a)]);
+  }
+  return ring;
+}
+
+/** Everyone's shared location, ours included while we share it. */
+function allLocations() {
+  const all = new Map(state.locations);
+  if (state.sharingLocation && state.myLocation && state.self) all.set(state.self, state.myLocation);
+  return all;
+}
+
+function renderLocations() {
+  const all = allLocations();
+  const features = [];
+  for (const [peerId, loc] of all) {
+    if (loc.acc && loc.acc > 3) {
+      features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [accuracyRing(loc.at, loc.acc)] }, properties: { color: peerColor(peerId) } });
+    }
+  }
+  setData("accuracy", { type: "FeatureCollection", features });
+  for (const [peerId, lm] of locMarkers) {
+    if (!all.has(peerId)) {
+      lm.marker.remove();
+      locMarkers.delete(peerId);
+    }
+  }
+  for (const [peerId, loc] of all) {
+    const color = safeColor(peerColor(peerId));
+    const name = peerId === state.self ? "You" : peerName(peerId);
+    let lm = locMarkers.get(peerId);
+    if (!lm || lm.color !== color) {
+      lm?.marker.remove();
+      const dot = el("div", { class: "loc-dot" });
+      dot.style.background = color;
+      const pulse = el("div", { class: "loc-pulse" });
+      pulse.style.background = color;
+      const label = el("span", { class: "loc-label" });
+      label.style.background = color;
+      const elm = el("div", { class: "loc", title: `${name}'s location` }, pulse, dot, label);
+      lm = { marker: new maplibregl.Marker({ element: elm, anchor: "center" }), label, color };
+      locMarkers.set(peerId, lm);
+      lm.marker.setLngLat(loc.at).addTo(map);
+    }
+    lm.label.textContent = name;
+    lm.marker.setLngLat(loc.at);
+  }
+}
+
+function setLocation(peerId, loc) {
+  if (peerId === state.self) return;
+  if (loc) state.locations.set(peerId, loc);
+  else state.locations.delete(peerId);
+  renderLocations();
+  renderPeople();
+}
+
+function flyToLocation(peerId) {
+  const loc = allLocations().get(peerId);
+  if (!loc) return;
+  unfollow();
+  state.fitted = true;
+  map.flyTo({ center: loc.at, zoom: Math.max(map.getZoom(), 17), duration: 900 });
+  if (narrow()) setPanel(false);
+}
+
+// Sharing our own: only while the toggle is on, never remembered across
+// visits. The server keeps it only as long as this socket is open.
+let watchId = null;
+let lastLocationSent = 0;
+let locationTimer = null;
+let wakeLock = null;
+let firstFix = true;
+
+function sendLocation() {
+  clearTimeout(locationTimer);
+  locationTimer = null;
+  const now = performance.now();
+  if (now - lastLocationSent < LOCATION_MS) {
+    locationTimer = setTimeout(sendLocation, LOCATION_MS - (now - lastLocationSent));
+    return;
+  }
+  if (!(ws?.readyState === WebSocket.OPEN && state.self)) return;
+  lastLocationSent = now;
+  ws.send(JSON.stringify({ t: "location", loc: state.sharingLocation ? state.myLocation : null }));
+}
+
+async function keepAwake() {
+  // A phone that sleeps stops reporting; ask it not to while sharing.
+  if (!state.sharingLocation || document.visibilityState !== "visible" || wakeLock) return;
+  try {
+    wakeLock = await navigator.wakeLock?.request("screen");
+    wakeLock?.addEventListener("release", () => (wakeLock = null));
+  } catch {
+    wakeLock = null;
+  }
+}
+document.addEventListener("visibilitychange", keepAwake);
+
+function setSharingLocation(on) {
+  if (on === state.sharingLocation) return;
+  state.sharingLocation = on;
+  const btn = $("share-location");
+  btn.setAttribute("aria-pressed", String(on));
+  btn.classList.toggle("sharing", on);
+  btn.querySelector("span").textContent = on ? "Sharing" : "Location";
+  btn.title = on ? "Stop sharing your location" : "Share your live location with everyone in the session";
+  if (on) {
+    firstFix = true;
+    toast("Finding you… keep this page open to keep sharing", 4000);
+    watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const { longitude, latitude, accuracy } = pos.coords;
+        state.myLocation = { at: [round(longitude), round(latitude)], acc: Number.isFinite(accuracy) ? Math.round(accuracy * 10) / 10 : null };
+        if (firstFix) {
+          firstFix = false;
+          unfollow();
+          state.fitted = true;
+          map.flyTo({ center: state.myLocation.at, zoom: Math.max(map.getZoom(), 17), duration: 900 });
+        }
+        renderLocations();
+        sendLocation();
+      },
+      (err) => {
+        if (err.code === err.PERMISSION_DENIED) {
+          toast("Location is blocked for this page. Allow it in your browser's site settings to share.", 6000);
+          setSharingLocation(false);
+        } else if (firstFix) {
+          toast("Still looking for your location…", 4000);
+        }
+      },
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 },
+    );
+    keepAwake();
+  } else {
+    if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    state.myLocation = null;
+    lastLocationSent = 0;
+    sendLocation();
+    wakeLock?.release().catch(() => {});
+    wakeLock = null;
+  }
+  renderLocations();
+  renderPeople();
+}
+
+if ("geolocation" in navigator && window.isSecureContext) {
+  $("share-location").hidden = false;
+  $("share-location").addEventListener("click", () => setSharingLocation(!state.sharingLocation));
+}
+
 // ------------------------------------------------------------------ drawings
 
 const PIN_SVG = (color) =>
@@ -520,9 +698,16 @@ function renderPeople() {
     if (p.osmUser && p.osmUser.name !== p.name) bits.push(`OSM: ${p.osmUser.name}`);
     const n = editCount(p.id);
     if (p.editor) bits.push(`${n} ${n === 1 ? "edit" : "edits"}`);
+    const located = allLocations().has(p.id);
+    if (located) bits.push("sharing location");
     if (!p.online) bits.push("offline");
     const meta = el("div", { class: "person-meta", text: bits.join(" · ") });
     const row = el("li", { class: `person ${p.online ? "online" : "offline"}` }, avatar, el("div", { class: "person-main" }, name, meta));
+    if (located) {
+      const locate = el("button", { class: "btn btn-small btn-icon locate-btn", type: "button", title: `Show where ${p.id === state.self ? "you are" : p.name + " is"}`, onclick: () => flyToLocation(p.id) });
+      locate.append(svg(SMALL_PIN));
+      row.append(locate);
+    }
     if (p.id !== state.self) {
       const following = state.following === p.id;
       const btn = el("button", {
@@ -568,7 +753,7 @@ function messageNode(m) {
   const head = el("div", { class: "msg-head" }, author, el("span", { class: "msg-time", text: fmtTime(m.ts) }));
   if (m.at) {
     const pin = el("span", { class: "msg-pin", title: "Show on the map" });
-    pin.append(svg(SMALL_PIN), document.createTextNode("on map"));
+    pin.append(svg(SMALL_PIN), document.createTextNode("pinned"));
     head.append(pin);
   }
   const li = el("li", { class: `msg${m.at ? " pinned" : ""}`, "data-id": m.id }, head, el("div", { class: "msg-text", text: m.text }));
@@ -602,8 +787,12 @@ function appendChat(m) {
   }
 }
 
+/** Server time at which a pinned message leaves the map. */
+const offMapAt = (m) => Math.max(m.ts + CHAT_ON_MAP_MS, state.chatShownUntil.get(m.id) || 0);
+
 function renderChatPins() {
-  const pinned = state.chat.filter((m) => m.at).slice(-MAX_PINNED_CHAT);
+  const now = serverNow();
+  const pinned = state.chat.filter((m) => m.at && offMapAt(m) > now).slice(-MAX_PINNED_CHAT);
   const keep = new Set(pinned.map((m) => m.id));
   for (const [id, mk] of chatPins) {
     if (!keep.has(id)) {
@@ -612,7 +801,12 @@ function renderChatPins() {
     }
   }
   for (const m of pinned) {
-    if (chatPins.has(m.id)) continue;
+    const fading = offMapAt(m) - now < CHAT_FADE_MS;
+    const existing = chatPins.get(m.id);
+    if (existing) {
+      existing.getElement().classList.toggle("fading", fading);
+      continue;
+    }
     const color = safeColor(peerColor(m.from));
     const bubble = el("div", { class: "chat-pin-bubble" }, el("b", { text: peerName(m.from) }), el("div", { class: "txt", text: m.text }));
     bubble.style.borderLeftColor = color;
@@ -630,11 +824,17 @@ function renderChatPins() {
         li.scrollIntoView({ block: "nearest", behavior: "smooth" });
       }
     });
+    if (fading) elm.classList.add("fading");
     chatPins.set(m.id, new maplibregl.Marker({ element: elm, anchor: "bottom" }).setLngLat(m.at).addTo(map));
   }
 }
+// Retire old bubbles as they age.
+setInterval(() => state.chat.length && renderChatPins(), 2000);
 
 function flyToChat(m) {
+  // Bring it back to the map for a while, if it had left.
+  state.chatShownUntil.set(m.id, serverNow() + CHAT_ON_MAP_MS);
+  renderChatPins();
   unfollow();
   state.fitted = true;
   map.flyTo({ center: m.at, zoom: Math.max(map.getZoom(), 17), duration: 900 });
@@ -784,6 +984,8 @@ function resetMarkers() {
   pinMarkers.clear();
   for (const m of chatPins.values()) m.remove();
   chatPins.clear();
+  for (const lm of locMarkers.values()) lm.marker.remove();
+  locMarkers.clear();
 }
 
 function handle(m) {
@@ -803,6 +1005,8 @@ function handle(m) {
       state.chat = m.chat || [];
       state.views = new Map(Object.entries(m.views || {}));
       state.selections = new Map(Object.entries(m.selections || {}));
+      state.locations = new Map(Object.entries(m.locations || {}));
+      state.clockOffset = typeof m.now === "number" ? m.now - Date.now() : 0;
       for (const d of state.drawings.values()) {
         const mm = d.id.match(/^d-(p\d+)-(\d+)$/);
         if (mm && mm[1] === state.self) state.drawCounter = Math.max(state.drawCounter, Number(mm[2]));
@@ -818,15 +1022,23 @@ function handle(m) {
       renderEdits();
       renderDrawings();
       renderChat();
+      renderLocations();
       if (map.loaded()) initialFit();
       else map.once("load", initialFit);
       sendView();
+      // Still sharing after a reconnect: tell the server again.
+      if (state.sharingLocation && state.myLocation) {
+        lastLocationSent = 0;
+        sendLocation();
+      }
       break;
     }
     case "peer": {
       const prev = state.peers.get(m.peer.id);
       state.peers.set(m.peer.id, m.peer);
       refreshCursor(m.peer.id);
+      if (!m.peer.online && state.locations.has(m.peer.id)) setLocation(m.peer.id, null);
+      else if (prev && prev.name !== m.peer.name) renderLocations();
       if (!m.peer.online && state.following === m.peer.id) toast(`${m.peer.name} went offline`);
       if (!prev && m.peer.id !== state.self) toast(`${m.peer.name} joined`);
       renderPeople();
@@ -836,6 +1048,9 @@ function handle(m) {
     }
     case "cursor":
       setCursor(m.from, m.at);
+      break;
+    case "location":
+      setLocation(m.from, m.loc);
       break;
     case "view":
       state.views.set(m.from, m.view);
