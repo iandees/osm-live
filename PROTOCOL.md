@@ -316,28 +316,8 @@ shown only on desktops: phones and tablets have no editor listening there.
 
 ## Writing a client
 
-[CLIENTS.md](CLIENTS.md) is the checklist of what a client should and may
-support, with a column per client for tracking parity. What follows is a
-walk-through of the basics.
-
-The osm-gpui client is
-[`src/live_session.rs`](https://github.com/iandees/osm-gpui/blob/main/src/live_session.rs) (protocol and edit features)
-and [`src/live_session_ui.rs`](https://github.com/iandees/osm-gpui/blob/main/src/live_session_ui.rs) (the app side); the JOSM one is
-[josm-live-session](https://github.com/iandees/josm-live-session). A client needs to (in JOSM terms):
-
-1. `POST /api/sessions` to start one (or take a pasted `/s/<id>` link to
-   join), open the socket, and send `hello` with a `key` it keeps for the
-   session.
-2. Register a Remote Control handler for `join_live_session` (see "Joining
-   through Remote Control" above) with `RemoteControl.addRequestHandler`,
-   with its own permission that asks the user, so the viewer's "Join in my
-   editor" button works with JOSM too.
-3. Listen for `DataSet` changes and, throttled to a few a second, turn the
-   layer's modified/new/deleted primitives into `EditFeature`s, then send
-   the difference from what it last sent as `edits.patch`.
-4. Send `cursor` from the map's mouse-motion listener and `view` when the
-   map view settles.
-5. Draw the other peers' cursors, edit features, drawings, shared
-   locations and photo pins (open the photo on click) in a `Layer` of
-   its own, never in the
-   `OsmDataLayer`.
+[CLIENTS.md](CLIENTS.md) lists what a client should and may support. The
+osm-gpui client ([`src/live_session.rs`](https://github.com/iandees/osm-gpui/blob/main/src/live_session.rs)
+and [`src/live_session_ui.rs`](https://github.com/iandees/osm-gpui/blob/main/src/live_session_ui.rs))
+and [josm-live-session](https://github.com/iandees/josm-live-session) are
+reference implementations, and the web viewer is in `public/`.
