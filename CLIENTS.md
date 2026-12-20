@@ -47,9 +47,9 @@ the web viewer.
 | | Feature | Level | Web | gpui | JOSM | Notes |
 |---|---|---|---|---|---|---|
 | ☐ | Copy the link, with the passcode in `#p=` | MUST | ✓ | ✓ | ✓ |  |
-| ☐ | Show the passcode (masked, reveal, copy) | SHOULD | ✓ | ✓ | ~ | The server never sends it; keep what you were given; JOSM: shown in plain text in the panel; no mask, no copy button |
-| ☐ | Choose whether the link includes the passcode | MAY | ✓ |  |  |  |
-| ☐ | Show a QR code of the link, so phones can join quickly | SHOULD | ✓ |  |  | Web: `public/qr.js`, no dependencies |
+| ☐ | Show the passcode (masked, reveal, copy) | SHOULD | ✓ | ✓ | ~ | The server never sends it; keep what you were given; no mask, no copy button; JOSM built, unit-tested, not yet run in JOSM: Share has a masked field with Show and Copy; the panel still shows it in plain text |
+| ☐ | Choose whether the link includes the passcode | MAY | ✓ |  | ~ | JOSM built, unit-tested, not yet run in JOSM: checkbox in Share |
+| ☐ | Show a QR code of the link, so phones can join quickly | SHOULD | ✓ |  | ~ | Web: `public/qr.js`, no dependencies; JOSM built, unit-tested, not yet run in JOSM: Tools > Live Session > Share; checked with OpenCV and zxing-cpp |
 | ☐ | Pick a title and a private (default) or open session when starting | MAY | n/a |  |  | `title`, `private: false`; osm-gpui always starts private with no title; JOSM: title fixed to "<name>'s JOSM session", always private |
 
 ## Presence
@@ -62,8 +62,8 @@ the web viewer.
 | ☐ | People list: online / offline, "You", Host tag | MUST | ✓ | ✓ | ✓ | Offline peers keep their edits |
 | ☐ | People list detail: client, edit count | SHOULD | ✓ |  |  | osm-gpui: client and edit count are not shown |
 | ☐ | Follow someone's view, and stop | SHOULD | ✓ | ✓ | ✓ |  |
-| ☐ | Fit the map to the session on joining (watchers); editors offer it instead | MAY | ✓ |  |  | Editors should offer (a button) rather than jump the mapper's map away from their own work |
-| ☐ | Send and show `select` (what an editor has selected) | MAY | ✓ | ~ | ~ | osm-gpui sends it; others' selections are not drawn; JOSM: sent and stored, not drawn |
+| ☐ | Fit the map to the session on joining (watchers); editors offer it instead | MAY | ✓ |  | ~ | Editors should offer (a button) rather than jump the mapper's map away from their own work; JOSM built, unit-tested, not yet run in JOSM: zooms to others' views, else their edits, else their pointers |
+| ☐ | Send and show `select` (what an editor has selected) | MAY | ✓ | ~ | ~ | osm-gpui sends it; others' selections are not drawn; JOSM built, unit-tested, not yet run in JOSM: others' selections outlined in their colour; only positive (real) ids resolve |
 | ☐ | Show a toast when someone joins or goes offline | MAY | ✓ |  |  |  |
 
 ## Edits (editors)
@@ -71,7 +71,7 @@ the web viewer.
 | | Feature | Level | Web | gpui | JOSM | Notes |
 |---|---|---|---|---|---|---|
 | ☐ | Publish unuploaded changes as edit features: `edits.reset` on connect and after upload, `edits.patch` for differences, throttled to a few a second | MUST | n/a | ~ | ✓ | Never send more than 20,000 features; osm-gpui: the 20,000-feature cap is not enforced on the client |
-| ☐ | Announce an upload with `uploaded` (then `edits.reset`) | MUST | n/a | ✓ |  | JOSM: shared edits clear through the periodic resync in about 2 s; its upload hook could send `uploaded` |
+| ☐ | Announce an upload with `uploaded` (then `edits.reset`) | MUST | n/a | ✓ | ~ | its upload hook could send `uploaded`; JOSM built, unit-tested, not yet run in JOSM: upload hook sends `uploaded` once the shared edit set shrinks |
 | ☐ | Draw others' edits (created / modified / deleted) in the peer's colour, **never in the OSM data layer** | MUST | ✓ | ✓ | ✓ | A layer of its own |
 | ☐ | Inspect an edit (tags, status) on click | SHOULD | ✓ |  |  |  |
 | ☐ | Set `editor: true` only for a real mapping editor | MUST | ✓ | ✓ | ✓ | Watchers are `false` |
@@ -90,8 +90,8 @@ the web viewer.
 | | Feature | Level | Web | gpui | JOSM | Notes |
 |---|---|---|---|---|---|---|
 | ☐ | Show others' strokes, arrows and pins | MUST | ✓ | ✓ | ✓ | Pins (with labels) are how to point at a place |
-| ☐ | Draw strokes, arrows and pins; undo; clear your own | SHOULD | ✓ | ~ |  | osm-gpui: no undo; Erase removes a single sketch or pin; JOSM: no sketch tool yet (others' drawings are shown) |
-| ☐ | Remove your own drawings; hosts remove any, or clear all | SHOULD | ✓ | ✓ |  |  |
+| ☐ | Draw strokes, arrows and pins; undo; clear your own | SHOULD | ✓ | ~ | ~ | osm-gpui: no undo; Erase removes a single sketch or pin; JOSM built, unit-tested, not yet run in JOSM: drag = line, Shift+drag = arrow, click = pin; Undo and Clear in the panel |
+| ☐ | Remove your own drawings; hosts remove any, or clear all | SHOULD | ✓ | ✓ | ~ | JOSM built, unit-tested, not yet run in JOSM: right-click a sketch; hosts get "Clear everyone's sketches" |
 
 ## Location and photos (phones in the field)
 
@@ -101,7 +101,7 @@ the web viewer.
 | ☐ | Share your own location, only on an explicit tap, at most one update every ~2 s | MAY | ✓ | n/a | n/a | Needs a device with GPS and a secure context; desktop editor, no GPS; desktop editor, no GPS |
 | ☐ | Show photo pins and open the photo on click | SHOULD | ✓ | ✓ | ✓ | `welcome.photos`, `photo.add`, `photo.remove` |
 | ☐ | Post photos (camera first on phones, re-encode to drop EXIF/GPS, send a thumbnail) | MAY | ✓ |  | n/a | Web only in practice; osm-gpui could upload a file but there is little reason on a desktop; web only in practice |
-| ☐ | Remove your own photos; hosts remove any | SHOULD | ✓ | ✓ |  | Photos expire after 7 days |
+| ☐ | Remove your own photos; hosts remove any | SHOULD | ✓ | ✓ | ~ | Photos expire after 7 days; JOSM built, unit-tested, not yet run in JOSM: right-click a camera marker |
 
 ## Host and safety controls
 
