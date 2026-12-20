@@ -20,7 +20,7 @@ the web viewer.
 | | Feature | Level | Web | gpui | JOSM | Notes |
 |---|---|---|---|---|---|---|
 | ☐ | `hello` first, with a per-session `key` generated once and kept for reconnects | MUST | ✓ | ✓ | ✓ | Same key = same identity, colour and stored edits |
-| ☐ | Reconnect with backoff after a dropped socket; send `ping` about every 25 s | MUST | ✓ | ~ | ✓ | Re-send state (edits, view, shared location) after `welcome`; osm-gpui: `view` and `select` are not re-sent after a reconnect |
+| ☐ | Reconnect with backoff after a dropped socket; send `ping` about every 25 s | MUST | ✓ | ✓ | ✓ | Re-send state (edits, view, shared location) after `welcome` |
 | ☐ | Keep the `key`, and the `hostToken` and passcode you were given, across restarts: the starter comes back as host, and nobody returns as a stranger beside an offline copy of themselves | SHOULD | ✓ | ~ |  | osm-gpui keeps the key 3 days; confirm hostToken and passcode |
 | ☐ | Build the whole view from `welcome` (peers, edits, drawings, chat, cursors, views, selections, locations, photos) | MUST | ✓ | ✓ | ✓ |  |
 | ☐ | Treat close codes correctly: 4001 ended; **4002 removed, 4004 locked, 4005 full, 4008 too fast: stop, do not reconnect**; 4003 ask for the passcode; 4000 and others reconnect | MUST | ✓ | ✓ | ✓ | Tell the user why |
@@ -60,7 +60,7 @@ the web viewer.
 | ☐ | Send `view` when the map settles (at most ~4/s) | MUST | ✓ | ✓ | ✓ |  |
 | ☐ | Draw others' cursors, labelled with name and colour | MUST | ✓ | ✓ | ✓ | Watchers differ from editors |
 | ☐ | People list: online / offline, "You", Host tag | MUST | ✓ | ✓ | ✓ | Offline peers keep their edits |
-| ☐ | People list detail: client, edit count | SHOULD | ✓ |  |  | osm-gpui: client and edit count are not shown |
+| ☐ | People list detail: client, edit count | SHOULD | ✓ | ✓ |  |  |
 | ☐ | Follow someone's view, and stop | SHOULD | ✓ | ✓ | ✓ |  |
 | ☐ | Fit the map to the session on joining (watchers); editors offer it instead | MAY | ✓ |  | ~ | Editors should offer (a button) rather than jump the mapper's map away from their own work; JOSM built, unit-tested, not yet run in JOSM: zooms to others' views, else their edits, else their pointers |
 | ☐ | Send and show `select` (what an editor has selected) | MAY | ✓ | ~ | ~ | osm-gpui sends it; others' selections are not drawn; JOSM built, unit-tested, not yet run in JOSM: others' selections outlined in their colour; only positive (real) ids resolve |
@@ -70,7 +70,7 @@ the web viewer.
 
 | | Feature | Level | Web | gpui | JOSM | Notes |
 |---|---|---|---|---|---|---|
-| ☐ | Publish unuploaded changes as edit features: `edits.reset` on connect and after upload, `edits.patch` for differences, throttled to a few a second | MUST | n/a | ~ | ✓ | Never send more than 20,000 features; osm-gpui: the 20,000-feature cap is not enforced on the client |
+| ☐ | Publish unuploaded changes as edit features: `edits.reset` on connect and after upload, `edits.patch` for differences, throttled to a few a second | MUST | n/a | ✓ | ✓ | Never send more than 20,000 features; Keep each frame under 512 KiB: split a big reset into a reset plus patches |
 | ☐ | Announce an upload with `uploaded` (then `edits.reset`) | MUST | n/a | ✓ | ~ | its upload hook could send `uploaded`; JOSM built, unit-tested, not yet run in JOSM: upload hook sends `uploaded` once the shared edit set shrinks |
 | ☐ | Draw others' edits (created / modified / deleted) in the peer's colour, **never in the OSM data layer** | MUST | ✓ | ✓ | ✓ | A layer of its own |
 | ☐ | Inspect an edit (tags, status) on click | SHOULD | ✓ |  |  |  |
@@ -114,7 +114,7 @@ the web viewer.
 | ☐ | Make another person a host (`promote`); the owner can remove one (`demote`) | SHOULD | ✓ | ✓ | ✓ |  |
 | ☐ | **When the starter leaves the session (the Leave action), offer to hand it over (`promote` someone, then leave) instead of ending it for everyone** | MUST | ✓ | ✓ | ✓ | A host with no one else online may just end it |
 | ☐ | When the starter quits the editor, offer the same hand-over | SHOULD | n/a |  |  | JOSM: plugins have no exit hook, so quitting leaves the session open (24 h) |
-| ☐ | End the session: owner with `DELETE`, any host with `{"t":"end"}`, after a confirmation | MUST | ✓ | ~ | ✓ | osm-gpui: a host alone leaving ends the session with no confirmation |
+| ☐ | End the session: owner with `DELETE`, any host with `{"t":"end"}`, after a confirmation | MUST | ✓ | ✓ | ✓ |  |
 
 ## Everywhere
 
