@@ -316,6 +316,10 @@ shown only on desktops: phones and tablets have no editor listening there.
 
 ## Writing a client
 
+[CLIENTS.md](CLIENTS.md) is the checklist of what a client should and may
+support, with a column per client for tracking parity. What follows is a
+walk-through of the basics.
+
 The osm-gpui client is
 [`src/live_session.rs`](https://github.com/iandees/osm-gpui/blob/main/src/live_session.rs) (protocol and edit features)
 and [`src/live_session_ui.rs`](https://github.com/iandees/osm-gpui/blob/main/src/live_session_ui.rs) (the app side); the JOSM one is

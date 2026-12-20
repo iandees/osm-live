@@ -13,7 +13,8 @@ ban and lock; see "Private sessions" and "Host controls" in the protocol.
 Anyone else watches, chats, sketches and shares their phone's location from
 the web viewer at `/s/<session id>`.
 
-The wire protocol is in [PROTOCOL.md](PROTOCOL.md).
+The wire protocol is in [PROTOCOL.md](PROTOCOL.md), and what a client should
+support is in [CLIENTS.md](CLIENTS.md).
 
 - `src/index.ts`: Hono app, the HTTP API under `/api/*`.
 - `src/session.ts`: `LiveSession`, one Durable Object per session
