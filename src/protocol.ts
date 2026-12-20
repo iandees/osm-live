@@ -107,7 +107,6 @@ export interface ChatMessage {
   from: string;
   ts: number;
   text: string;
-  at: LonLat | null;
   kind: "chat" | "uploaded";
 }
 

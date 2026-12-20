@@ -535,9 +535,8 @@ export class LiveSession extends DurableObject<Env> {
       case "chat": {
         const text = parseChatText(m.text);
         if (text === null) return this.error(ws, "bad_message", `chat text must be 1–${LIMITS.chatChars} chars`);
-        const at = parseOptionalLonLat(m.at);
-        if (at === undefined) return this.error(ws, "bad_message", "chat.at must be [lon, lat] or null");
-        return this.addChat(from, text, at, "chat");
+        // Older clients send `at`; it is ignored.
+        return this.addChat(from, text, "chat");
       }
       case "draw.add":
         return this.onDrawAdd(ws, from, m);
@@ -630,14 +629,14 @@ export class LiveSession extends DurableObject<Env> {
     }
     this.broadcast({ t: "uploaded", from, changeset, count }, ws);
     const noun = count === 1 ? "change" : "changes";
-    this.addChat(from, `Uploaded ${count} ${noun} in changeset ${changeset}`, null, "uploaded");
+    this.addChat(from, `Uploaded ${count} ${noun} in changeset ${changeset}`, "uploaded");
   }
 
-  private addChat(from: string, text: string, at: LonLat | null, kind: ChatMessage["kind"]) {
+  private addChat(from: string, text: string, kind: ChatMessage["kind"]) {
     const seq = this.sql
       .exec<{ seq: number }>("INSERT INTO chat (json) VALUES ('') RETURNING seq")
       .one().seq;
-    const msg: ChatMessage = { id: `m${seq}`, from, ts: Date.now(), text, at, kind };
+    const msg: ChatMessage = { id: `m${seq}`, from, ts: Date.now(), text, kind };
     this.sql.exec("UPDATE chat SET json = ? WHERE seq = ?", JSON.stringify(msg), seq);
     this.sql.exec("DELETE FROM chat WHERE seq <= ?", seq - LIMITS.chatKept);
     this.broadcast({ t: "chat", msg });

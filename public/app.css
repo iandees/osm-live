@@ -127,18 +127,12 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
 .msg-author { font-weight: 700; }
 .msg-time { color: var(--ink-soft); font-size: 11.5px; }
 .msg-text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.msg.pinned { cursor: pointer; }
-.msg.pinned:hover { background: var(--bg-soft); }
-.msg-pin { display: inline-flex; align-items: center; gap: 3px; font-size: 11.5px; color: var(--accent); font-weight: 600; }
-.msg-pin svg { width: 12px; height: 12px; }
 .msg.system { margin: 4px 0; padding: 7px 10px; background: #eefaf2; border: 1px solid #cdebd8; color: #135c33; font-size: 13.5px; display: flex; gap: 8px; align-items: center; }
 .msg.system .swatch { width: 10px; height: 10px; }
 .empty { color: var(--ink-soft); font-size: 13.5px; padding: 6px 8px; }
 .chat-form { display: flex; gap: 6px; padding: 10px 12px; border-top: 1px solid var(--line); }
 .chat-form input { flex: 1; min-width: 0; height: 36px; padding: 0 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg-soft); }
 .chat-form input:focus { outline: 2px solid var(--accent); outline-offset: -1px; background: #fff; }
-.pin-toggle[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
-.pin-hint { padding: 0 12px 10px; margin-top: -4px; font-size: 12px; color: var(--accent); }
 
 /* ------------------------------------------------------------------ on the map */
 .cursor { pointer-events: none; will-change: transform; }
@@ -149,19 +143,6 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
 }
 .cursor.watcher { opacity: 0.85; }
 
-.chat-pin { display: flex; flex-direction: column; align-items: center; cursor: pointer; }
-.chat-pin-bubble {
-  max-width: 220px; padding: 6px 10px; background: #fff; border-radius: 10px; border-left: 4px solid; box-shadow: var(--shadow);
-  font-size: 13px; line-height: 1.3; overflow-wrap: anywhere;
-}
-.chat-pin-bubble b { display: block; font-size: 11.5px; }
-.chat-pin-bubble .txt { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-.chat-pin-stem { width: 2px; height: 10px; }
-.chat-pin-dot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); }
-.chat-pin.flash .chat-pin-bubble { animation: flash 1.2s ease 2; }
-/* Fades out over its last seconds on the map; snaps back if shown again. */
-.chat-pin.fading { opacity: 0.15; transition: opacity 8s linear; }
-
 .loc { position: relative; width: 18px; height: 18px; pointer-events: none; }
 .loc-dot { position: absolute; inset: 0; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); }
 .loc-pulse { position: absolute; inset: 0; border-radius: 50%; opacity: 0.45; animation: loc-pulse 2s ease-out infinite; }
@@ -171,12 +152,10 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
   white-space: nowrap; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
 }
 @media (prefers-reduced-motion: reduce) { .loc-pulse { animation: none; } }
-@keyframes flash { 50% { transform: scale(1.08); } }
 
 .draw-pin { display: flex; flex-direction: column; align-items: center; pointer-events: none; }
 .draw-pin svg { width: 30px; height: 30px; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.35)); }
 .draw-pin-label { margin-bottom: 2px; padding: 2px 8px; border-radius: 6px; background: #fff; font-size: 13px; font-weight: 600; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pending-pin { width: 14px; height: 14px; border-radius: 50%; background: var(--accent); border: 3px solid #fff; box-shadow: 0 0 0 2px var(--accent); }
 
 .maplibregl-popup-content { border-radius: 10px; padding: 10px 12px; font-size: 13px; box-shadow: var(--shadow); }
 .feat-popup h3 { margin: 0 0 4px; font-size: 13.5px; display: flex; gap: 6px; align-items: center; }

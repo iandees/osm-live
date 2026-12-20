@@ -318,7 +318,7 @@ describe("WebSocket protocol", () => {
     a.send({ t: "uploaded", changeset: 123456, count: 3 });
     expect(await b.next("uploaded")).toEqual({ t: "uploaded", from: "p1", changeset: 123456, count: 3 });
     const sys = await a.next("chat");
-    expect(sys.msg).toMatchObject({ from: "p1", kind: "uploaded", at: null });
+    expect(sys.msg).toMatchObject({ from: "p1", kind: "uploaded" });
     expect(sys.msg.text).toContain("123456");
 
     for (const c of [a, b, late, w]) c.close();
@@ -331,7 +331,7 @@ describe("WebSocket protocol", () => {
     a.send(big);
     expect((await a.next("error")).code).toBe("too_big");
     // Still connected.
-    a.send({ t: "chat", text: "still here", at: null });
+    a.send({ t: "chat", text: "still here" });
     expect((await a.next("chat")).msg.text).toBe("still here");
     a.close();
   });
@@ -355,15 +355,16 @@ describe("WebSocket protocol", () => {
     const s = await createSession();
     const { c: a } = await join(s.id, "ann");
     const { c: b } = await join(s.id, "bob");
-    a.send({ t: "chat", text: "  <b>hi</b> there ", at: [-93.27, 44.98] });
+    a.send({ t: "chat", text: "  <b>hi</b> there ", at: [-93.27, 44.98] }); // `at` is ignored
     const [ma, mb] = await Promise.all([a.next("chat"), b.next("chat")]);
     expect(ma).toEqual(mb);
-    expect(ma.msg).toMatchObject({ from: "p1", text: "<b>hi</b> there", at: [-93.27, 44.98], kind: "chat" });
+    expect(ma.msg).toMatchObject({ from: "p1", text: "<b>hi</b> there", kind: "chat" });
+    expect(ma.msg).not.toHaveProperty("at");
     expect(ma.msg.id).toMatch(/^m\d+$/);
 
-    a.send({ t: "chat", text: "", at: null });
+    a.send({ t: "chat", text: "" });
     expect((await a.next("error")).code).toBe("bad_message");
-    a.send({ t: "chat", text: "x".repeat(1001), at: null });
+    a.send({ t: "chat", text: "x".repeat(1001) });
     expect((await a.next("error")).code).toBe("bad_message");
 
     const { c: late, welcome } = await join(s.id, "cat");
@@ -428,7 +429,7 @@ describe("WebSocket protocol", () => {
       a.send(bad);
       expect((await a.next("error")).code, bad).toBe("bad_message");
     }
-    a.send({ t: "chat", text: "ok", at: null });
+    a.send({ t: "chat", text: "ok" });
     await a.next("chat");
     a.close();
   });

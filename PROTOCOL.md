@@ -144,20 +144,19 @@ is refused with `error` and not applied.
 
 | Client sends | Everyone (sender included) gets |
 |---|---|
-| `{"t":"chat","text":"…","at":[lon,lat] \| null}` | `{"t":"chat","msg":ChatMessage}` |
+| `{"t":"chat","text":"…"}` | `{"t":"chat","msg":ChatMessage}` |
 
 ```json
 ChatMessage = {"id": "m17", "from": "p1", "ts": 1734600000000,
-               "text": "…", "at": [lon, lat] | null,
+               "text": "…",
                "kind": "chat" | "uploaded"}
 ```
 
-`text` is 1–1000 chars of plain text, shown as text, never as HTML. A message
-with `at` is pinned to that place on the map for **two minutes** after its
-`ts` (by the server's clock: add `welcome.now` minus your own clock), then
-leaves the map; the chat list keeps it, and clicking it there shows it on
-the map again for another two minutes. The server adds an `"uploaded"`
-message when a peer announces an upload.
+`text` is 1–1000 chars of plain text, shown as text, never as HTML. Chat is
+not tied to a place: to point at something on the map, drop a pin
+(see Drawing). Older clients may still send an `at`; it is ignored, and
+messages never have one. The server adds an `"uploaded"` message when a peer
+announces an upload.
 
 ### Drawing
 
@@ -275,6 +274,6 @@ and [`src/live_session_ui.rs`](https://github.com/iandees/osm-gpui/blob/main/src
 4. Send `cursor` from the map's mouse-motion listener and `view` when the
    map view settles.
 5. Draw the other peers' cursors, edit features, drawings, shared
-   locations, photo pins (open the photo on click) and pinned chat (only
-   for its two minutes on the map) in a `Layer` of its own, never in the
+   locations and photo pins (open the photo on click) in a `Layer` of
+   its own, never in the
    `OsmDataLayer`.

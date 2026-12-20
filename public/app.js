@@ -11,10 +11,6 @@ const keyFor = (id) => `osm-live:key:${id}`;
 const CURSOR_MS = 66; // ~15 a second
 const VIEW_MS = 250; // ~4 a second
 const DELETED_COLOR = "#d1312b";
-const MAX_PINNED_CHAT = 25;
-// Messages pinned to the map leave it after this; the chat list keeps them.
-const CHAT_ON_MAP_MS = 2 * 60 * 1000;
-const CHAT_FADE_MS = 10 * 1000;
 const LOCATION_MS = 2000; // at most one location update this often
 
 // ------------------------------------------------------------------ state
@@ -34,14 +30,11 @@ const state = {
   myLocation: null, // { at, acc } while sharing and fixed
   sharingLocation: false,
   clockOffset: 0, // server clock minus ours, from welcome.now
-  chatShownUntil: new Map(), // message id -> server ms, for pins shown again on request
   following: null,
   fitted: false,
   ended: false,
   drawCounter: 0,
   tool: "none",
-  pinChat: false,
-  pendingChatAt: null,
   unread: 0,
 };
 
@@ -902,8 +895,6 @@ function renderPeople() {
 
 // ------------------------------------------------------------------ chat
 
-const chatPins = new Map(); // message id -> Marker
-
 function fmtTime(ts) {
   return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
@@ -920,14 +911,7 @@ function messageNode(m) {
   const author = el("span", { class: "msg-author", text: peerName(m.from) });
   author.style.color = color;
   const head = el("div", { class: "msg-head" }, author, el("span", { class: "msg-time", text: fmtTime(m.ts) }));
-  if (m.at) {
-    const pin = el("span", { class: "msg-pin", title: "Show on the map" });
-    pin.append(svg(SMALL_PIN), document.createTextNode("pinned"));
-    head.append(pin);
-  }
-  const li = el("li", { class: `msg${m.at ? " pinned" : ""}`, "data-id": m.id }, head, el("div", { class: "msg-text", text: m.text }));
-  if (m.at) li.addEventListener("click", () => flyToChat(m));
-  return li;
+  return el("li", { class: "msg", "data-id": m.id }, head, el("div", { class: "msg-text", text: m.text }));
 }
 
 function renderChat() {
@@ -936,7 +920,6 @@ function renderChat() {
   if (!state.chat.length) list.append(el("li", { class: "empty", text: "No messages yet. Say hello!" }));
   for (const m of state.chat) list.append(messageNode(m));
   list.scrollTop = list.scrollHeight;
-  renderChatPins();
 }
 
 function appendChat(m) {
@@ -948,7 +931,6 @@ function appendChat(m) {
   list.append(messageNode(m));
   while (list.children.length > 500) list.firstChild.remove();
   if (atBottom || m.from === state.self) list.scrollTop = list.scrollHeight;
-  if (m.at || m.kind === "uploaded") renderChatPins();
   if (narrow() && !document.body.classList.contains("panel-open") && m.from !== state.self) {
     state.unread += 1;
     $("unread").textContent = String(state.unread);
@@ -956,98 +938,12 @@ function appendChat(m) {
   }
 }
 
-/** Server time at which a pinned message leaves the map. */
-const offMapAt = (m) => Math.max(m.ts + CHAT_ON_MAP_MS, state.chatShownUntil.get(m.id) || 0);
-
-function renderChatPins() {
-  const now = serverNow();
-  const pinned = state.chat.filter((m) => m.at && offMapAt(m) > now).slice(-MAX_PINNED_CHAT);
-  const keep = new Set(pinned.map((m) => m.id));
-  for (const [id, mk] of chatPins) {
-    if (!keep.has(id)) {
-      mk.remove();
-      chatPins.delete(id);
-    }
-  }
-  for (const m of pinned) {
-    const fading = offMapAt(m) - now < CHAT_FADE_MS;
-    const existing = chatPins.get(m.id);
-    if (existing) {
-      existing.getElement().classList.toggle("fading", fading);
-      continue;
-    }
-    const color = safeColor(peerColor(m.from));
-    const bubble = el("div", { class: "chat-pin-bubble" }, el("b", { text: peerName(m.from) }), el("div", { class: "txt", text: m.text }));
-    bubble.style.borderLeftColor = color;
-    bubble.querySelector("b").style.color = color;
-    const stem = el("div", { class: "chat-pin-stem" });
-    stem.style.background = color;
-    const dot = el("div", { class: "chat-pin-dot" });
-    dot.style.background = color;
-    const elm = el("div", { class: "chat-pin", title: `${peerName(m.from)}: ${m.text}` }, bubble, stem, dot);
-    elm.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const li = $("messages").querySelector(`[data-id="${CSS.escape(m.id)}"]`);
-      if (li) {
-        if (narrow()) setPanel(true);
-        li.scrollIntoView({ block: "nearest", behavior: "smooth" });
-      }
-    });
-    if (fading) elm.classList.add("fading");
-    chatPins.set(m.id, new maplibregl.Marker({ element: elm, anchor: "bottom" }).setLngLat(m.at).addTo(map));
-  }
-}
-// Retire old bubbles as they age.
-setInterval(() => state.chat.length && renderChatPins(), 2000);
-
-function flyToChat(m) {
-  // Bring it back to the map for a while, if it had left.
-  state.chatShownUntil.set(m.id, serverNow() + CHAT_ON_MAP_MS);
-  renderChatPins();
-  unfollow();
-  state.fitted = true;
-  map.flyTo({ center: m.at, zoom: Math.max(map.getZoom(), 17), duration: 900 });
-  const mk = chatPins.get(m.id);
-  if (mk) {
-    const e = mk.getElement();
-    e.classList.remove("flash");
-    void e.offsetWidth;
-    e.classList.add("flash");
-  }
-  if (narrow()) setPanel(false);
-}
-
-let pendingPinMarker = null;
-function setPinChat(on) {
-  state.pinChat = on;
-  $("pin-toggle").setAttribute("aria-pressed", String(on));
-  $("pin-hint").hidden = !on;
-  if (!on) {
-    state.pendingChatAt = null;
-    pendingPinMarker?.remove();
-    pendingPinMarker = null;
-  }
-}
-
-$("pin-toggle").addEventListener("click", () => {
-  setPinChat(!state.pinChat);
-  $("chat-input").focus();
-});
-
 $("chat-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const input = $("chat-input");
   const text = input.value.trim();
   if (!text) return;
-  let at = null;
-  if (state.pinChat) {
-    const c = state.pendingChatAt || map.getCenter().wrap().toArray();
-    at = [Number(c[0].toFixed(7)), Number(c[1].toFixed(7))];
-  }
-  if (send({ t: "chat", text, at })) {
-    input.value = "";
-    setPinChat(false);
-  }
+  if (send({ t: "chat", text })) input.value = "";
 });
 
 // ------------------------------------------------------------------ panel (mobile)
@@ -1151,8 +1047,6 @@ function resetMarkers() {
   state.cursors.clear();
   for (const m of pinMarkers.values()) m.remove();
   pinMarkers.clear();
-  for (const m of chatPins.values()) m.remove();
-  chatPins.clear();
   for (const lm of locMarkers.values()) lm.marker.remove();
   locMarkers.clear();
   for (const m of photoMarkers.values()) m.remove();
@@ -1166,12 +1060,6 @@ function recolor(peerId) {
     c.marker.remove();
     state.cursors.delete(peerId);
     if (c.target) setCursor(peerId, c.target);
-  }
-  for (const [id, mk] of chatPins) {
-    if (state.chat.find((x) => x.id === id)?.from === peerId) {
-      mk.remove();
-      chatPins.delete(id);
-    }
   }
   for (const [id, mk] of photoMarkers) {
     if (state.photos.get(id)?.from === peerId) {
@@ -1521,19 +1409,10 @@ $("pin-form").addEventListener("submit", (e) => {
   hidePinForm();
 });
 
-// Click on the map with no tool: choose a chat pin spot, or inspect an edit.
+// Click on the map with no tool: inspect an edit.
 map.on("click", (e) => {
   if (state.tool !== "none") return;
-  if (narrow() && document.body.classList.contains("panel-open") && !state.pinChat) return setPanel(false);
-  if (state.pinChat) {
-    const ll = e.lngLat.wrap();
-    state.pendingChatAt = [ll.lng, ll.lat];
-    pendingPinMarker?.remove();
-    pendingPinMarker = new maplibregl.Marker({ element: el("div", { class: "pending-pin" }) }).setLngLat(ll).addTo(map);
-    $("pin-hint").textContent = "Pinned where you clicked. Type your message and send.";
-    $("chat-input").focus();
-    return;
-  }
+  if (narrow() && document.body.classList.contains("panel-open")) return setPanel(false);
   const layers = ["edits-points", "edits-created", "edits-modified", "edits-deleted", "edits-fill", "edits-deleted-fill"].filter((l) => map.getLayer(l));
   const hits = map.queryRenderedFeatures([[e.point.x - 4, e.point.y - 4], [e.point.x + 4, e.point.y + 4]], { layers });
   if (!hits.length) return;
@@ -1575,7 +1454,6 @@ document.addEventListener("keydown", (e) => {
   const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName);
   if (e.key === "Escape") {
     if (!$("pin-form").hidden) hidePinForm();
-    else if (state.pinChat) setPinChat(false);
     else setTool("none");
     return;
   }
