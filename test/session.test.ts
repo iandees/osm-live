@@ -623,7 +623,7 @@ describe("private sessions and host controls", () => {
     expect((await c.closed).code).toBe(4003);
   });
 
-  it("lets the host change the passcode and lock the session", async () => {
+  it("lets the host lock the session, but not change the passcode", async () => {
     const s = await createSession("x", { passcode: "hunter22" });
     const { c: host } = await hostJoin(s.id, s);
     const { c: ann } = await join(s.id, "ann", { passcode: "hunter22" });
@@ -633,21 +633,22 @@ describe("private sessions and host controls", () => {
     expect((await ann.next("error")).code).toBe("forbidden");
 
     host.send({ t: "session.set", passcode: "new-secret" });
-    expect(await host.next("session.settings")).toMatchObject({ locked: false, passcode: true });
-    const old = await connect(s.id);
-    old.send({ t: "hello", name: "bob", client: "t/1", key: key("bob"), editor: false, passcode: "hunter22" });
-    expect((await old.closed).code).toBe(4003);
-    const { c: bob } = await join(s.id, "bob", { passcode: "new-secret" });
+    expect((await host.next("error")).message).toMatch(/cannot be changed/);
+    host.send({ t: "session.set", passcode: null });
+    expect((await host.next("error")).message).toMatch(/cannot be changed/);
+    host.send({ t: "session.set" });
+    expect((await host.next("error")).code).toBe("bad_message");
 
     host.send({ t: "session.set", locked: true });
-    expect(await ann.next("session.settings", (m) => m.locked === true)).toBeTruthy();
+    expect(await ann.next("session.settings", (m) => m.locked === true)).toMatchObject({ passcode: true });
     const late = await connect(s.id);
-    late.send({ t: "hello", name: "cat", client: "t/1", key: key("cat"), editor: false, passcode: "new-secret" });
+    late.send({ t: "hello", name: "cat", client: "t/1", key: key("cat"), editor: false, passcode: "hunter22" });
     expect((await late.closed).code).toBe(4004);
 
-    host.send({ t: "session.set", locked: false, passcode: null });
-    const { c: dan } = await join(s.id, "dan");
-    for (const c of [host, ann, bob, dan]) c.close();
+    host.send({ t: "session.set", locked: false });
+    expect(await ann.next("session.settings", (m) => m.locked === false)).toBeTruthy();
+    const { c: dan } = await join(s.id, "dan", { passcode: "hunter22" });
+    for (const c of [host, ann, dan]) c.close();
   });
 
   it("kicks a peer, who can come back, and bans one, who cannot", async () => {

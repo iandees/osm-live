@@ -35,6 +35,10 @@ in `hello`. Send your own `"passcode"` (4–64 printable characters) to choose
 it, or `"private": false` (or `"passcode": null`) for a session anyone with the link
 can join, in which case `passcode` comes back `null`.
 
+The passcode is fixed when the session is made: it cannot be changed or
+removed afterwards (`session.set` with a `passcode` is refused). To shut out
+newcomers, lock the session.
+
 `viewUrl` has the passcode in its fragment (`/s/<id>#p=<passcode>`), so one
 link does it all in the web viewer; browsers never send a fragment to a
 server. A client given such a link must take the passcode from the fragment
@@ -269,14 +273,13 @@ Only the host (`Peer.host`) may send these; others get `forbidden`.
 | `{"t":"demote","peer":"p3"}` | `{"t":"peer","peer":Peer}` | Take a host's controls away. Only the owner (the host who started it, with the `hostToken`; `Peer.owner`) may, and the owner cannot be demoted. |
 | `{"t":"end"}` | `{"t":"session.end"}`, then every socket closes with 4001 | End the session for everyone, as `DELETE` does. Any host may. |
 | `{"t":"session.set","locked":true}` | `{"t":"session.settings","locked":true,"passcode":true}` | Lock the session: newcomers are refused (4004), but anyone who has been in before can still come back. `false` unlocks. |
-| `{"t":"session.set","passcode":"…" \| null}` | `{"t":"session.settings",…}` | Change the passcode (4–64 printable characters), or remove it with `null`. People already in stay. |
 
 A host cannot be kicked or banned (demote them first). Hosts and the
 `hostToken` need not be the same person: a session lasts until someone ends
 it, or 24 hours after the last person leaves, so the starter can promote
 another mapper and go. Clients that end the session when their user leaves
 should offer to hand it over instead. A banned person who comes back with a
-new `key` is a newcomer: lock the session, or change the passcode, to stop that.
+new `key` is a newcomer: lock the session to stop that.
 
 ### Server messages
 

@@ -11,7 +11,6 @@ import {
   parseLocation,
   parseName,
   parseOptionalLonLat,
-  parsePasscode,
   parseView,
   type ChatMessage,
   type Drawing,
@@ -725,11 +724,7 @@ export class LiveSession extends DurableObject<Env> {
         });
         return;
       case "session.set":
-        this.onSessionSet(ws, from, m).catch((e) => {
-          console.error("session.set failed", e);
-          this.error(ws, "bad_message", "could not change the session");
-        });
-        return;
+        return this.onSessionSet(ws, from, m);
       case "hello":
         return this.error(ws, "bad_message", "already joined");
       default:
@@ -927,27 +922,12 @@ export class LiveSession extends DurableObject<Env> {
     this.broadcast({ t: "peer", peer: this.peer(target) });
   }
 
-  private async onSessionSet(ws: WebSocket, from: string, m: Record<string, unknown>) {
+  /** Lock or unlock the session. (The passcode is set when it is made and cannot be changed.) */
+  private onSessionSet(ws: WebSocket, from: string, m: Record<string, unknown>) {
     if (!this.requireHost(ws, from)) return;
-    if (m.locked === undefined && m.passcode === undefined) {
-      return this.error(ws, "bad_message", "session.set needs locked and/or passcode");
-    }
-    if (m.locked !== undefined && typeof m.locked !== "boolean") {
-      return this.error(ws, "bad_message", "locked must be a boolean");
-    }
-    let passcode: string | null | undefined;
-    if (m.passcode !== undefined) {
-      passcode = m.passcode === null ? null : parsePasscode(m.passcode);
-      if (passcode === undefined) return this.error(ws, "bad_message", "passcode must be 4–64 printable characters, or null");
-    }
-    const hash = typeof passcode === "string" ? await hashPasscode(this.meta("id") ?? "", passcode) : null;
-    if (!this.exists() || this.ended()) return;
-    if (m.locked !== undefined) this.setMeta("locked", m.locked ? "1" : "0");
-    if (passcode === null) this.sql.exec("DELETE FROM meta WHERE k = 'passcodeHash'");
-    else if (hash !== null) {
-      this.setMeta("passcodeHash", hash);
-      this.passcodeFails = [];
-    }
+    if (m.passcode !== undefined) return this.error(ws, "bad_message", "the passcode cannot be changed");
+    if (typeof m.locked !== "boolean") return this.error(ws, "bad_message", "session.set needs locked: true|false");
+    this.setMeta("locked", m.locked ? "1" : "0");
     this.broadcast({ t: "session.settings", ...this.settings() });
   }
 

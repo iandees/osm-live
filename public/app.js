@@ -1392,14 +1392,6 @@ $("end-session").addEventListener("click", () => {
   if (confirm(`End this session for everyone? Everything in it is deleted.${extra} (To leave and keep it going, make someone else a host first.)`)) send({ t: "end" });
 });
 $("lock-toggle").addEventListener("click", () => send({ t: "session.set", locked: !state.session?.locked }));
-$("passcode-set").addEventListener("click", () => {
-  const v = prompt("New passcode (4–64 characters). Leave empty to let anyone with the link join.", "");
-  if (v === null) return;
-  const p = v.trim();
-  if (p && (p.length < 4 || p.length > 64)) return toast("A passcode needs 4–64 characters");
-  send({ t: "session.set", passcode: p || null });
-  if (p) localStorage.setItem(passFor(SESSION_ID), p);
-});
 $("clear-all").addEventListener("click", () => {
   if (confirm("Remove everyone's drawings?")) send({ t: "draw.clear", mine: false });
 });
