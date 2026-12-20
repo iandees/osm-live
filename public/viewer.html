@@ -24,7 +24,7 @@
       <div class="topbar-actions">
         <span id="conn" class="conn conn-connecting" role="status">Connecting…</span>
         <button id="join-editor" class="btn" type="button" title="Map along: open this session in osm-gpui or JOSM (Remote Control must be on)">Join in my editor</button>
-        <button id="copy-link" class="btn" type="button" title="Copy the link to this session">Copy link</button>
+        <button id="share" class="btn" type="button" title="Invite people: link, passcode and QR code">Share</button>
         <button id="me" class="btn btn-me" type="button" title="Change your name and colour">
           <span class="swatch" id="me-swatch"></span><span id="me-name">You</span>
         </button>
@@ -114,6 +114,28 @@
         </fieldset>
         <div class="dialog-actions"><button class="btn btn-primary" value="ok" id="name-ok">Join</button></div>
       </form>
+    </dialog>
+
+    <dialog id="share-dialog" class="dialog share-dialog">
+      <h2>Invite people</h2>
+      <p>Scan this with a phone camera to join, or send the link.</p>
+      <div id="qr" class="qr" role="img" aria-label="QR code for the link below"></div>
+      <label for="share-link">Link</label>
+      <div class="share-row">
+        <input id="share-link" readonly />
+        <button type="button" class="btn" id="share-copy">Copy</button>
+      </div>
+      <div id="share-pass" hidden>
+        <label for="share-pass-value">Passcode</label>
+        <div class="share-row">
+          <input id="share-pass-value" type="password" readonly autocomplete="off" />
+          <button type="button" class="btn" id="share-pass-show" aria-pressed="false">Show</button>
+          <button type="button" class="btn" id="share-pass-copy">Copy</button>
+        </div>
+        <label class="check"><input type="checkbox" id="share-include" checked /> Put the passcode in the link and QR code</label>
+        <p class="hint" id="share-pass-note"></p>
+      </div>
+      <form method="dialog" class="dialog-actions"><button class="btn btn-primary">Done</button></form>
     </dialog>
 
     <dialog id="passcode-dialog" class="dialog">

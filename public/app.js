@@ -1,6 +1,8 @@
 // Web viewer for OSM live sessions. Protocol: PROTOCOL.md.
 // All user-supplied text is put in the page with textContent, never innerHTML.
 
+import { qrSvg } from "/qr.js";
+
 const maplibregl = window.maplibregl;
 const $ = (id) => document.getElementById(id);
 
@@ -1607,13 +1609,61 @@ $("join-editor").addEventListener("click", async () => {
   }
 });
 
-$("copy-link").addEventListener("click", async () => {
+// ------------------------------------------------------------------ sharing
+
+async function copyText(text, what) {
   try {
-    await navigator.clipboard.writeText(`${location.origin}/s/${SESSION_ID}`);
-    toast("Link copied");
+    await navigator.clipboard.writeText(text);
+    toast(`${what} copied`);
   } catch {
-    toast(`${location.origin}/s/${SESSION_ID}`, 6000);
+    toast(text, 6000);
   }
+}
+
+/** The link to this session, with the passcode in its fragment if asked. */
+function shareLink(withPasscode) {
+  const pass = localStorage.getItem(passFor(SESSION_ID));
+  return `${location.origin}/s/${SESSION_ID}${withPasscode && pass ? `#p=${encodeURIComponent(pass)}` : ""}`;
+}
+
+function renderShare() {
+  const pass = localStorage.getItem(passFor(SESSION_ID));
+  const priv = !!state.session?.passcode;
+  $("share-pass").hidden = !priv;
+  if (priv) {
+    $("share-pass-value").value = pass || "";
+    $("share-pass-value").type = "password";
+    $("share-pass-show").textContent = "Show";
+    $("share-pass-show").setAttribute("aria-pressed", "false");
+    for (const id of ["share-pass-show", "share-pass-copy", "share-include"]) $(id).disabled = !pass;
+    $("share-pass-note").textContent = pass
+      ? "With the passcode in the link, people who open it join straight away. Without it, they are asked for it."
+      : "This browser doesn't have the passcode. Ask the host for it, or open the link they gave you.";
+  }
+  const link = shareLink(priv && pass && $("share-include").checked);
+  $("share-link").value = link;
+  try {
+    const svg = new DOMParser().parseFromString(qrSvg(link), "image/svg+xml").documentElement;
+    $("qr").replaceChildren(document.importNode(svg, true));
+  } catch {
+    $("qr").replaceChildren(el("p", { text: "The link is too long for a QR code." }));
+  }
+}
+
+$("share").addEventListener("click", () => {
+  $("share-include").checked = true;
+  renderShare();
+  $("share-dialog").showModal();
+});
+$("share-include").addEventListener("change", renderShare);
+$("share-copy").addEventListener("click", () => copyText($("share-link").value, "Link"));
+$("share-pass-copy").addEventListener("click", () => copyText($("share-pass-value").value, "Passcode"));
+$("share-pass-show").addEventListener("click", () => {
+  const input = $("share-pass-value");
+  const show = input.type === "password";
+  input.type = show ? "text" : "password";
+  $("share-pass-show").textContent = show ? "Hide" : "Show";
+  $("share-pass-show").setAttribute("aria-pressed", String(show));
 });
 
 // Colours to pick from: the server's palette, minus the ones too light to

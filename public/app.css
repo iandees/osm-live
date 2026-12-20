@@ -210,6 +210,13 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
 .photo-caption:empty { display: none; }
 .photo-actions { display: flex; gap: 6px; flex: none; }
 
+.share-dialog .qr { width: min(260px, 70vw); margin: 0 auto 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; line-height: 0; }
+.share-dialog .qr svg { width: 100%; height: auto; display: block; }
+.share-row { display: flex; gap: 6px; margin-bottom: 12px; }
+.share-row input { flex: 1; min-width: 0; }
+.share-dialog .check { display: flex; align-items: center; gap: 8px; font-weight: 400; margin: 0 0 6px; }
+.share-dialog .check input { width: auto; height: auto; }
+.share-dialog .hint { margin: 0; font-size: 13px; }
 .overlay { position: absolute; inset: 0; z-index: 10; display: grid; place-items: center; background: rgba(16, 24, 40, 0.5); }
 .overlay-card { max-width: 420px; margin: 16px; padding: 24px 28px; background: #fff; border-radius: 16px; box-shadow: var(--shadow); text-align: center; }
 .overlay-card h2 { margin: 0 0 8px; }
@@ -228,7 +235,7 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
 @media (max-width: 760px) {
   :root { --top-h: 52px; }
   .topbar { left: 8px; right: 8px; top: 8px; padding: 0 6px 0 12px; }
-  .subtitle, #copy-link, .btn-me #me-name { display: none; }
+  .subtitle, #share, .btn-me #me-name { display: none; }
   .btn-me { width: 36px; padding: 0; }
   .only-narrow { display: inline-flex; }
   .panel {
