@@ -12,11 +12,17 @@ interface Created {
   wsUrl: string;
 }
 
-async function createSession(title?: string): Promise<Created> {
+interface Created2 extends Created {
+  hostUrl: string;
+  passcode: string | null;
+}
+
+/** An open session (no passcode) unless `extra` says otherwise. */
+async function createSession(title?: string, extra: Msg = { private: false }): Promise<Created2> {
   const res = await fetchApi("/api/sessions", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(title === undefined ? {} : { title }),
+    body: JSON.stringify(title === undefined ? extra : { title, ...extra }),
   });
   expect(res.status).toBe(201);
   return res.json();
@@ -131,7 +137,8 @@ describe("HTTP API", () => {
     const s = await createSession("Mapathon");
     expect(s.id).toMatch(/^[0-9a-z]{16}$/);
     expect(s.hostToken.length).toBeGreaterThanOrEqual(32);
-    expect(s.viewUrl).toBe(`${ORIGIN}/s/${s.id}`);
+    expect(s.viewUrl).toBe(`${ORIGIN}/s/${s.id}`); // private: false, so no passcode
+    expect(s.passcode).toBeNull();
     expect(s.wsUrl).toBe(`wss://live.example/api/sessions/${s.id}/ws`);
 
     const info = await (await fetchApi(`/api/sessions/${s.id}`)).json<Msg>();
@@ -561,7 +568,127 @@ describe("WebSocket protocol", () => {
   });
 });
 
-describe("abuse limits", () => {
+describe("private sessions and host controls", () => {
+  const hostJoin = (id: string, host: Created2, name = "host") => join(id, name, { hostToken: host.hostToken });
+
+  it("is private by default: a passcode comes back, in the link's fragment", async () => {
+    const s = await createSession("x", {});
+    expect(s.passcode).toMatch(/^[0-9a-z]{8}$/);
+    expect(s.viewUrl).toBe(`${ORIGIN}/s/${s.id}#p=${s.passcode}`);
+    expect(s.hostUrl).toContain(`#host=${s.hostToken}&p=${s.passcode}`);
+    const info = await (await fetchApi(`/api/sessions/${s.id}`)).json<Msg>();
+    expect(info).toMatchObject({ locked: false, passcode: true });
+    expect(JSON.stringify(info)).not.toContain(s.passcode!);
+  });
+
+  it("takes a chosen passcode, and refuses a bad one", async () => {
+    const s = await createSession("x", { passcode: "open sesame" });
+    expect(s.passcode).toBe("open sesame");
+    const res = await fetchApi("/api/sessions", { method: "POST", body: JSON.stringify({ passcode: "abc" }) });
+    expect(res.status).toBe(400);
+  });
+
+  it("keeps out newcomers without the passcode, but not the host or returning peers", async () => {
+    const s = await createSession("x", { passcode: "hunter22" });
+    const none = await connect(s.id);
+    none.send({ t: "hello", name: "eve", client: "t/1", key: key("eve"), editor: false });
+    expect((await none.next("error")).code).toBe("passcode");
+    expect((await none.closed).code).toBe(4003);
+
+    const wrong = await connect(s.id);
+    wrong.send({ t: "hello", name: "eve", client: "t/1", key: key("eve"), editor: false, passcode: "nope1234" });
+    expect((await wrong.closed).code).toBe(4003);
+
+    const { c: ann } = await join(s.id, "ann", { passcode: "hunter22" });
+    const { c: host } = await hostJoin(s.id, s);
+    ann.close();
+    await new Promise((r) => setTimeout(r, 50));
+    // Back with just her key.
+    const { welcome } = await join(s.id, "ann");
+    expect(welcome.self).toBe("p1");
+    host.close();
+  });
+
+  it("slows passcode guessing", async () => {
+    const s = await createSession("x", { passcode: "hunter22" });
+    for (let i = 0; i < 10; i++) {
+      const c = await connect(s.id);
+      c.send({ t: "hello", name: "eve", client: "t/1", key: key(`eve${i}`), editor: false, passcode: `guess${i}xx` });
+      await c.closed;
+    }
+    // Even the right one is refused for a while.
+    const c = await connect(s.id);
+    c.send({ t: "hello", name: "eve", client: "t/1", key: key("eve"), editor: false, passcode: "hunter22" });
+    expect((await c.next("error")).message).toMatch(/too many/);
+    expect((await c.closed).code).toBe(4003);
+  });
+
+  it("lets the host change the passcode and lock the session", async () => {
+    const s = await createSession("x", { passcode: "hunter22" });
+    const { c: host } = await hostJoin(s.id, s);
+    const { c: ann } = await join(s.id, "ann", { passcode: "hunter22" });
+    await host.next("peer");
+
+    ann.send({ t: "session.set", locked: true });
+    expect((await ann.next("error")).code).toBe("forbidden");
+
+    host.send({ t: "session.set", passcode: "new-secret" });
+    expect(await host.next("session.settings")).toMatchObject({ locked: false, passcode: true });
+    const old = await connect(s.id);
+    old.send({ t: "hello", name: "bob", client: "t/1", key: key("bob"), editor: false, passcode: "hunter22" });
+    expect((await old.closed).code).toBe(4003);
+    const { c: bob } = await join(s.id, "bob", { passcode: "new-secret" });
+
+    host.send({ t: "session.set", locked: true });
+    expect(await ann.next("session.settings", (m) => m.locked === true)).toBeTruthy();
+    const late = await connect(s.id);
+    late.send({ t: "hello", name: "cat", client: "t/1", key: key("cat"), editor: false, passcode: "new-secret" });
+    expect((await late.closed).code).toBe(4004);
+
+    host.send({ t: "session.set", locked: false, passcode: null });
+    const { c: dan } = await join(s.id, "dan");
+    for (const c of [host, ann, bob, dan]) c.close();
+  });
+
+  it("kicks a peer, who can come back, and bans one, who cannot", async () => {
+    const s = await createSession();
+    const { c: host } = await hostJoin(s.id, s);
+    const { c: ann } = await join(s.id, "ann");
+    const { c: bob } = await join(s.id, "bob");
+    await host.next("peer");
+    await host.next("peer");
+
+    ann.send({ t: "kick", peer: "p3" });
+    expect((await ann.next("error")).code).toBe("forbidden");
+
+    host.send({ t: "kick", peer: "p2" });
+    expect((await ann.closed).code).toBe(4002);
+    await join(s.id, "ann"); // allowed back
+
+    // Bob has things on the map; a ban takes them off.
+    bob.send({ t: "edits.reset", features: [building("w-1")] });
+    bob.send({ t: "chat", text: "buy my stuff" });
+    bob.send({ t: "draw.add", drawing: { id: "d-p3-1", kind: "pin", coords: [[-93.27, 44.98]], color: "#e6194b", width: 3, label: "spam" } });
+    await host.next("draw.add");
+    host.send({ t: "ban", peer: "p3" });
+    expect(await host.next("peer.banned")).toMatchObject({ peer: "p3", from: "p1" });
+    expect((await bob.closed).code).toBe(4002);
+
+    const again = await connect(s.id);
+    again.send({ t: "hello", name: "bob", client: "t/1", key: key("bob"), editor: true });
+    expect((await again.closed).code).toBe(4002);
+
+    const { welcome } = await join(s.id, "cat");
+    expect(welcome.peers.map((p: Msg) => p.id)).not.toContain("p3");
+    expect(welcome.drawings).toEqual([]);
+    expect(welcome.edits.p3).toBeUndefined();
+    expect(welcome.chat.some((m: Msg) => m.from === "p3")).toBe(false);
+
+    host.send({ t: "kick", peer: "p1" });
+    expect((await host.next("error")).message).toMatch(/host cannot/);
+    host.close();
+  });
+
   it("drops messages over the rate limit and closes sockets that keep going", async () => {
     const s = await createSession();
     const { c: ann } = await join(s.id, "ann");

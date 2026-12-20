@@ -74,3 +74,6 @@ export class TokenBucket {
     return true;
   }
 }
+
+/** A passcode as stored: salted with the session id so equal passcodes differ. */
+export const hashPasscode = (sessionId: string, passcode: string) => sha256Hex(`${sessionId}:${passcode}`);

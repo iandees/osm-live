@@ -8,6 +8,8 @@ const SESSION_ID = (location.pathname.match(/^\/s\/([0-9a-z]{16})\/?$/) || [])[1
 const NAME_KEY = "osm-live:name";
 const COLOR_KEY = "osm-live:color";
 const keyFor = (id) => `osm-live:key:${id}`;
+const passFor = (id) => `osm-live:pass:${id}`;
+const hostFor = (id) => `osm-live:host:${id}`;
 const CURSOR_MS = 66; // ~15 a second
 const VIEW_MS = 250; // ~4 a second
 const DELETED_COLOR = "#d1312b";
@@ -52,6 +54,15 @@ const peerName = (id) => state.peers.get(id)?.name || "someone";
 function randomKey() {
   const bytes = crypto.getRandomValues(new Uint8Array(24));
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Links can carry a passcode and a host token in the fragment (`#p=…&host=…`):
+// keep them, then take them out of the address bar and history.
+if (SESSION_ID && location.hash.length > 1) {
+  const frag = new URLSearchParams(location.hash.slice(1));
+  if (frag.get("p")) localStorage.setItem(passFor(SESSION_ID), frag.get("p").slice(0, 64));
+  if (/^[\x21-\x7e]{1,256}$/.test(frag.get("host") || "")) localStorage.setItem(hostFor(SESSION_ID), frag.get("host"));
+  history.replaceState(null, "", location.pathname + location.search);
 }
 
 function sessionKey() {
@@ -870,6 +881,22 @@ function renderPeople() {
       locate.append(svg(SMALL_PIN));
       row.append(locate);
     }
+    if (me()?.host && p.id !== state.self && !p.host) {
+      const act = (verb, what) =>
+        el("button", {
+          class: "btn btn-small",
+          type: "button",
+          title: what,
+          text: verb,
+          onclick: () => {
+            const msg = verb === "Ban"
+              ? `Ban ${p.name}? They are removed for good, and everything they posted is deleted.`
+              : `Remove ${p.name} from the session? They can rejoin.`;
+            if (confirm(msg)) send({ t: verb === "Ban" ? "ban" : "kick", peer: p.id });
+          },
+        });
+      row.append(act("Kick", `Disconnect ${p.name}; they can come back`), act("Ban", `Remove ${p.name} for good and delete what they posted`));
+    }
     if (p.id !== state.self) {
       const following = state.following === p.id;
       const btn = el("button", {
@@ -890,6 +917,10 @@ function renderPeople() {
     $("me-name").textContent = mine.name;
     $("me-swatch").style.background = safeColor(mine.color);
     $("clear-all").hidden = !mine.host;
+    $("host-tools").hidden = !mine.host;
+    const locked = !!state.session?.locked;
+    $("lock-toggle").textContent = locked ? "Locked" : "Lock";
+    $("lock-toggle").setAttribute("aria-pressed", String(locked));
   }
 }
 
@@ -983,7 +1014,12 @@ function connect() {
   const sock = new WebSocket(wsUrl());
   ws = sock;
   sock.addEventListener("open", () => {
-    sock.send(JSON.stringify({ t: "hello", name: localStorage.getItem(NAME_KEY) || "Guest", client: "web", key: sessionKey(), editor: false }));
+    const hello = { t: "hello", name: localStorage.getItem(NAME_KEY) || "Guest", client: "web", key: sessionKey(), editor: false };
+    const passcode = localStorage.getItem(passFor(SESSION_ID));
+    const hostToken = localStorage.getItem(hostFor(SESSION_ID));
+    if (passcode) hello.passcode = passcode;
+    if (hostToken) hello.hostToken = hostToken;
+    sock.send(JSON.stringify(hello));
   });
   sock.addEventListener("message", (e) => {
     if (e.data === "pong") return;
@@ -1003,6 +1039,10 @@ function connect() {
     if (ws !== sock) return;
     clearInterval(keepAliveTimer);
     if (e.code === 4001 || state.ended) return ended();
+    if (e.code === 4002) return blocked("You were removed", "The host removed you from this session.");
+    if (e.code === 4004) return blocked("This session is locked", "The host has stopped new people joining. Ask them to unlock it, then reload.");
+    if (e.code === 4005) return blocked("This session is full", "Too many people are in it. Try again later.");
+    if (e.code === 4003) return needPasscode(e.reason);
     if (e.code === 4000) {
       setConn("offline", "Refused");
       toast(`The server refused to join: ${e.reason || "bad hello"}`, 6000);
@@ -1034,6 +1074,34 @@ function ended() {
   try {
     ws?.close();
   } catch {}
+}
+
+/** Closed for good: no point reconnecting. */
+function blocked(title, text) {
+  state.ended = true;
+  setConn("offline", "Closed");
+  showOverlay(title, text);
+}
+
+async function needPasscode(reason) {
+  const had = localStorage.getItem(passFor(SESSION_ID));
+  setConn("offline", "Passcode needed");
+  const d = $("passcode-dialog");
+  const input = $("passcode-input");
+  $("passcode-intro").textContent = !had
+    ? "Ask the person who shared it for the passcode."
+    : /too many/.test(reason || "")
+      ? "Too many wrong tries. Wait a minute and try again."
+      : "That passcode didn't work. Check it and try again.";
+  input.value = "";
+  d.addEventListener("cancel", (e) => e.preventDefault(), { once: true });
+  await new Promise((resolve) => {
+    d.addEventListener("close", resolve, { once: true });
+    d.showModal();
+    input.focus();
+  });
+  localStorage.setItem(passFor(SESSION_ID), input.value.trim().slice(0, 64));
+  connect();
 }
 
 function notFound() {
@@ -1193,6 +1261,34 @@ function handle(m) {
       for (const [id, d] of state.drawings) if (!m.mine || d.from === m.from) state.drawings.delete(id);
       renderDrawings();
       break;
+    case "peer.banned": {
+      // The peer and everything they posted, gone.
+      const id = m.peer;
+      state.peers.delete(id);
+      state.edits.delete(id);
+      state.views.delete(id);
+      state.selections.delete(id);
+      setLocation(id, null);
+      for (const [did, d] of state.drawings) if (d.from === id) state.drawings.delete(did);
+      for (const [pid, p] of state.photos) if (p.from === id) removePhoto(pid);
+      state.chat = state.chat.filter((c) => c.from !== id);
+      if (state.following === id) unfollow();
+      const c = state.cursors.get(id);
+      if (c) {
+        c.marker.remove();
+        state.cursors.delete(id);
+      }
+      renderPeople();
+      renderEdits();
+      renderDrawings();
+      renderChat();
+      renderSelections();
+      break;
+    }
+    case "session.settings":
+      state.session = { ...state.session, locked: m.locked, passcode: m.passcode };
+      renderPeople();
+      break;
     case "error":
       toast(m.message || "The server refused that");
       break;
@@ -1273,6 +1369,15 @@ $("clear-mine").addEventListener("click", () => {
   const n = [...state.drawings.values()].filter((d) => d.from === state.self).length;
   if (!n) return toast("You haven't drawn anything");
   if (confirm(`Remove your ${n} drawing${n === 1 ? "" : "s"}?`)) send({ t: "draw.clear", mine: true });
+});
+$("lock-toggle").addEventListener("click", () => send({ t: "session.set", locked: !state.session?.locked }));
+$("passcode-set").addEventListener("click", () => {
+  const v = prompt("New passcode (4–64 characters). Leave empty to let anyone with the link join.", "");
+  if (v === null) return;
+  const p = v.trim();
+  if (p && (p.length < 4 || p.length > 64)) return toast("A passcode needs 4–64 characters");
+  send({ t: "session.set", passcode: p || null });
+  if (p) localStorage.setItem(passFor(SESSION_ID), p);
 });
 $("clear-all").addEventListener("click", () => {
   if (confirm("Remove everyone's drawings?")) send({ t: "draw.clear", mine: false });

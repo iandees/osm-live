@@ -8,6 +8,8 @@ Worker at [live.mapki.com](https://live.mapki.com).
 Editors that speak it:
 [osm-gpui](https://github.com/iandees/osm-gpui) (built in) and JOSM (the
 [josm-live-session](https://github.com/iandees/josm-live-session) plugin).
+New sessions are private (a passcode is made for them), and the host can kick,
+ban and lock; see "Private sessions" and "Host controls" in the protocol.
 Anyone else watches, chats, sketches and shares their phone's location from
 the web viewer at `/s/<session id>`.
 

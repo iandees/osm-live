@@ -80,6 +80,10 @@
     <aside class="panel" id="panel" aria-label="People and chat">
       <section class="people">
         <h2>People <span class="count" id="people-count"></span></h2>
+        <div class="host-tools" id="host-tools" hidden>
+          <button type="button" class="btn btn-small" id="lock-toggle" aria-pressed="false" title="Stop new people joining (anyone already here can stay and come back)">Lock</button>
+          <button type="button" class="btn btn-small" id="passcode-set" title="Change or remove the passcode newcomers need">Passcode…</button>
+        </div>
         <ul id="people" class="people-list"></ul>
       </section>
       <section class="chat">
@@ -109,6 +113,16 @@
           <div class="swatches" id="swatches"></div>
         </fieldset>
         <div class="dialog-actions"><button class="btn btn-primary" value="ok" id="name-ok">Join</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="passcode-dialog" class="dialog">
+      <form method="dialog" id="passcode-form">
+        <h2>This session is private</h2>
+        <p id="passcode-intro">Ask the person who shared it for the passcode.</p>
+        <label for="passcode-input">Passcode</label>
+        <input id="passcode-input" type="text" maxlength="64" minlength="4" required autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <div class="dialog-actions"><button class="btn btn-primary" value="ok">Join</button></div>
       </form>
     </dialog>
 

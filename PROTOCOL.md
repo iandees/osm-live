@@ -17,24 +17,34 @@ Object per session). It also serves the web viewer at `/s/<session id>`.
 
 | Method | Path | |
 |---|---|---|
-| `POST` | `/api/sessions` | Create a session. Body (optional): `{"title": "..."}`. Returns `201 {"id", "hostToken", "viewUrl", "wsUrl"}`. |
-| `GET` | `/api/sessions/:id` | `200 {"id", "title", "createdAt", "ended", "peers": [Peer]}`, or `404`. |
+| `POST` | `/api/sessions` | Create a session. Body (optional): `{"title": "...", "passcode": "...", "private": false}`. Returns `201 {"id", "hostToken", "viewUrl", "hostUrl", "passcode", "wsUrl"}`. See "Private sessions". `429` if one address makes too many. |
+| `GET` | `/api/sessions/:id` | `200 {"id", "title", "createdAt", "ended", "locked", "passcode", "peers": [Peer]}` (`passcode` says whether newcomers need one; it is never sent), or `404`. |
 | `DELETE` | `/api/sessions/:id` | End the session. Needs `Authorization: Bearer <hostToken>`. Everyone connected gets `session.end`; stored state is deleted. |
 | `GET` | `/api/sessions/:id/ws` | WebSocket upgrade. `404` for a session that was never created or has ended. |
 | `GET` | `/s/:id` | The web viewer. |
 
 Session ids are 16 characters of `[0-9a-z]` (about 80 bits), so the link is
-the capability: whoever has it can watch and take part. The `hostToken` is
-only needed to end the session or to remove other people's drawings.
+a capability: whoever has it can reach the session. The `hostToken` is
+needed to end the session and to act as host (below).
 
-A session that nobody has connected to for 24 hours is deleted. An ended
-session leaves a tombstone for 24 hours, so `GET` can answer `"ended": true`.
+### Private sessions
 
-## WebSocket
+A new session is **private by default**: the server makes an 8-character
+passcode and returns it as `passcode`. Anyone joining for the first time has to send it
+in `hello`. Send your own `"passcode"` (4–64 printable characters) to choose
+it, or `"private": false` (or `"passcode": null`) for a session anyone with the link
+can join, in which case `passcode` comes back `null`.
 
-Text frames, one JSON object each, with a `t` (type) field. Coordinates are
-always `[lon, lat]` in WGS84, as in GeoJSON. The literal text frame `ping` is
-answered with `pong` (without waking the session), for keep-alives.
+`viewUrl` has the passcode in its fragment (`/s/<id>#p=<passcode>`), so one
+link does it all in the web viewer; browsers never send a fragment to a
+server. A client given such a link must take the passcode from the fragment
+and send it in `hello`. `hostUrl` is the same link opened as the host
+(`#host=<hostToken>&p=…`): keep it to yourself.
+
+The host (a `hello` with the `hostToken`) and anyone who has been in the
+session before (their `key` is already known) do not need the passcode.
+Wrong guesses are slowed: after 10 in a minute, every guess is refused for
+the rest of the minute.
 
 ### Limits on abuse
 
@@ -44,7 +54,16 @@ dropped with `error` code `rate_limited`: cursor, view and location
 (burst of 60, 40 a second), chat and `uploaded` (burst of 5, one every two seconds)
 and everything else (burst of 60, 20 a second). A socket that keeps going
 (100 dropped messages with no 10-second pause) is closed with 4008. A session holds at most
-50 photos per person and 100 MB of photos in all.
+300 people (peers), and 50 photos each, 100 MB of photos in all.
+
+A session that nobody has connected to for 24 hours is deleted. An ended
+session leaves a tombstone for 24 hours, so `GET` can answer `"ended": true`.
+
+## WebSocket
+
+Text frames, one JSON object each, with a `t` (type) field. Coordinates are
+always `[lon, lat]` in WGS84, as in GeoJSON. The literal text frame `ping` is
+answered with `pong` (without waking the session), for keep-alives.
 
 ### Joining
 
@@ -58,6 +77,7 @@ connecting; anything else first, or nothing, closes the socket with code 4000.
  "key": "b3c1…",                // the client's secret, 16–64 chars, see below
  "editor": true,                // true for a mapping editor, false for a watcher
  "hostToken": "…",              // optional: proves this is the host
+ "passcode": "…",               // the session's passcode, if it has one and you are new here
  "osmUser": {"id": 1234, "name": "iandees"}}  // optional, self-reported
 ```
 
@@ -71,7 +91,8 @@ The server answers with `welcome`, which is the whole current state:
 ```json
 {"t": "welcome",
  "self": "p3",                   // your peer id
- "session": {"id": "…", "title": "…", "createdAt": 1734600000000},
+ "session": {"id": "…", "title": "…", "createdAt": 1734600000000,
+             "locked": false, "passcode": true},
  "peers": [Peer],                // everyone, online or not, you included
  "edits": {"p1": [EditFeature], "p3": [...]},
  "drawings": [Drawing],
@@ -236,15 +257,31 @@ session when it ends or expires. The viewer re-encodes photos before
 posting, so their metadata (the camera's GPS tags included) is never
 uploaded.
 
+### Host controls
+
+Only the host (`Peer.host`) may send these; others get `forbidden`.
+
+| Client sends | Everyone gets | |
+|---|---|---|
+| `{"t":"kick","peer":"p3"}` | (their socket closes with 4002) | Disconnect someone. They may rejoin. |
+| `{"t":"ban","peer":"p3"}` | `{"t":"peer.banned","peer":"p3","from":"p1"}` | Remove someone for good: their key is refused from now on (4002), and their edits, drawings, photos and chat are deleted. Clients drop the peer and all of it. |
+| `{"t":"session.set","locked":true}` | `{"t":"session.settings","locked":true,"passcode":true}` | Lock the session: newcomers are refused (4004), but anyone who has been in before can still come back. `false` unlocks. |
+| `{"t":"session.set","passcode":"…" \| null}` | `{"t":"session.settings",…}` | Change the passcode (4–64 printable characters), or remove it with `null`. People already in stay. |
+
+The host cannot be kicked or banned. A banned person who comes back with a
+new `key` is a newcomer: lock the session, or change the passcode, to stop that.
+
 ### Server messages
 
-- `{"t":"error","code":"too_big"|"bad_message"|"forbidden"|"limit"|"rate_limited","message":"…"}`
-  for a refused frame; the connection stays open.
+- `{"t":"error","code":"too_big"|"bad_message"|"forbidden"|"limit"|"rate_limited"|"passcode","message":"…"}`
+  for a refused frame; the connection stays open, except `passcode` (the
+  socket is closing).
 - `{"t":"session.end"}` when the host ends the session; the server then
   closes every socket with code 4001.
 
-Close codes: 4000 bad first frame, or no hello in time; 4001 ended or
-expired; 4008 sending too fast.
+Close codes: 4000 bad first frame, or no hello in time; 4001 ended or expired; 4002 removed by
+the host (do not reconnect); 4003 passcode missing or wrong (ask for it and
+reconnect); 4004 session locked; 4005 session full; 4008 sending too fast.
 
 ## Joining through Remote Control
 

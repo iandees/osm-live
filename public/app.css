@@ -55,6 +55,8 @@ body.drawing #map .maplibregl-canvas-container { cursor: crosshair; }
 .btn:focus-visible, .tool:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn-primary:hover { background: #1b52cc; }
+.host-tools { display: flex; gap: 8px; padding: 0 16px 8px; }
+.host-tools .btn[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
 .btn-small { height: 30px; padding: 0 10px; font-size: 13px; }
 .btn-icon { width: 36px; padding: 0; }
 .btn-me { max-width: 180px; }

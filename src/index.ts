@@ -1,6 +1,6 @@
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
-import { LIMITS, PHOTO_ID_RE, PHOTO_TYPES, parseCaption, parseLonLat, parseTitle } from "./protocol";
+import { LIMITS, PHOTO_ID_RE, PHOTO_TYPES, parseCaption, parseLonLat, parsePasscode, parseTitle } from "./protocol";
 import { LiveSession, type Env } from "./session";
 import { SESSION_ID_RE, randomId, sha256Hex } from "./util";
 
@@ -30,24 +30,38 @@ const tooMany = (c: Context<{ Bindings: Env }>) => {
   return c.json({ error: "too many requests, try again in a minute" }, 429);
 };
 
+// Body (all optional): `title`; `passcode` (4–64 chars) to require of anyone
+// joining; `private: false` for a session anyone with the link can join.
+// Without either, the server makes a passcode and returns it.
 app.post("/api/sessions", async (c) => {
   if (await limited(c, c.env.CREATE_LIMIT)) return tooMany(c);
   let title = "";
+  let passcode: string | null = randomId(8);
   const text = await c.req.text();
   if (text.trim()) {
-    let body: unknown;
+    let body: { title?: unknown; passcode?: unknown; private?: unknown } | null;
     try {
       body = JSON.parse(text);
     } catch {
       return c.json({ error: "body must be JSON" }, 400);
     }
-    const t = parseTitle((body as { title?: unknown } | null)?.title);
+    const t = parseTitle(body?.title);
     if (t === null) return c.json({ error: "title must be a string of at most 200 chars" }, 400);
     title = t;
+    if (body?.private !== undefined && typeof body.private !== "boolean") {
+      return c.json({ error: "private must be true or false" }, 400);
+    }
+    if (body?.passcode !== undefined && body.passcode !== null) {
+      const p = parsePasscode(body.passcode);
+      if (p === undefined) return c.json({ error: "passcode must be 4–64 printable characters" }, 400);
+      passcode = p;
+    } else if (body?.private === false || body?.passcode === null) {
+      passcode = null;
+    }
   }
   const id = randomId(16);
   const hostToken = randomId(40);
-  const created = await c.env.SESSIONS.getByName(id).create(id, title, await sha256Hex(hostToken));
+  const created = await c.env.SESSIONS.getByName(id).create(id, title, await sha256Hex(hostToken), { passcode });
   if (!created) return c.json({ error: "id collision, try again" }, 503);
 
   const url = new URL(c.req.url);
@@ -56,7 +70,11 @@ app.post("/api/sessions", async (c) => {
     {
       id,
       hostToken,
-      viewUrl: `${url.origin}/s/${id}`,
+      // The passcode rides in the fragment, which browsers never send to a server.
+      viewUrl: `${url.origin}/s/${id}${passcode ? `#p=${encodeURIComponent(passcode)}` : ""}`,
+      // Opens the viewer as the host (kick, ban, lock). Keep it to yourself.
+      hostUrl: `${url.origin}/s/${id}#host=${hostToken}${passcode ? `&p=${encodeURIComponent(passcode)}` : ""}`,
+      passcode,
       wsUrl: `${wsProto}//${url.host}/api/sessions/${id}/ws`,
     },
     201,

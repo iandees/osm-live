@@ -11,6 +11,7 @@ import {
   parseLocation,
   parseName,
   parseOptionalLonLat,
+  parsePasscode,
   parseView,
   type ChatMessage,
   type Drawing,
@@ -24,7 +25,7 @@ import {
   PHOTO_ID_RE,
   PHOTO_TTL_MS,
 } from "./protocol";
-import { TokenBucket, colorFor, randomId, sameHex, sha256Hex } from "./util";
+import { TokenBucket, colorFor, hashPasscode, randomId, sameHex, sha256Hex } from "./util";
 
 export interface Env {
   SESSIONS: DurableObjectNamespace<LiveSession>;
@@ -52,6 +53,11 @@ export type PhotoResult =
   | { ok: true; photo: Photo }
   | { ok: false; status: 403 | 404 | 409; error: string };
 
+export interface CreateOptions {
+  /** Passcode to require of newcomers, or null for none. */
+  passcode: string | null;
+}
+
 /** Deleted this long after the last socket goes away. */
 export const IDLE_MS = 24 * 60 * 60 * 1000;
 const MAX_SOCKETS = 500;
@@ -60,9 +66,15 @@ export const HELLO_MS = 10_000;
 
 /** WebSocket close codes, besides 4000 (bad first frame) and 4001 (ended). */
 export const CLOSE = {
+  removed: 4002, // kicked or banned by the host
+  passcode: 4003, // passcode missing, wrong, or too many wrong guesses
+  locked: 4004, // the host locked the session to newcomers
+  full: 4005,
   tooFast: 4008, // kept sending faster than the limits
 } as const;
 
+/** Wrong passcodes tolerated per minute before every guess is refused. */
+const PASSCODE_FAILS_PER_MIN = 10;
 /** Messages a socket may send: [burst, per second]. Over it, they are dropped. */
 const RATES = {
   move: [60, 40], // cursor, view, location
@@ -79,6 +91,7 @@ interface Limiter {
   lastStrike: number;
   lastWarned: number;
 }
+
 const rateClass = (t: string): RateClass =>
   t === "cursor" || t === "view" || t === "location" ? "move" : t === "chat" || t === "uploaded" ? "chat" : "action";
 
@@ -104,7 +117,7 @@ interface PeerRow {
   [k: string]: SqlStorageValue;
 }
 
-type ErrorCode = "too_big" | "bad_message" | "forbidden" | "limit" | "rate_limited";
+type ErrorCode = "too_big" | "bad_message" | "forbidden" | "limit" | "rate_limited" | "passcode";
 
 export type EndResult = "ok" | "forbidden" | "not_found";
 
@@ -113,6 +126,10 @@ export interface SessionInfo {
   title: string;
   createdAt: number;
   ended: boolean;
+  /** The host stopped newcomers joining. */
+  locked: boolean;
+  /** Newcomers need a passcode. */
+  passcode: boolean;
   peers: Peer[];
 }
 
@@ -122,6 +139,8 @@ export class LiveSession extends DurableObject<Env> {
   private selections = new Map<string, string[]>();
   /** Per-socket message limits; in memory, so a hibernated socket starts with a full allowance. */
   private limiters = new WeakMap<WebSocket, Limiter>();
+  /** When wrong passcodes were guessed, to slow guessing. */
+  private passcodeFails: number[] = [];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -142,7 +161,8 @@ export class LiveSession extends DurableObject<Env> {
         client TEXT NOT NULL,
         editor INTEGER NOT NULL,
         host INTEGER NOT NULL,
-        osm_user TEXT
+        osm_user TEXT,
+        banned INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS edits (
         peer TEXT NOT NULL,
@@ -169,7 +189,8 @@ export class LiveSession extends DurableObject<Env> {
         bytes INTEGER NOT NULL DEFAULT 0
       );
     `);
-    // Sessions made before this column existed.
+    // Sessions made before these columns existed.
+    this.addColumn("peers", "banned", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("photos", "bytes", "INTEGER NOT NULL DEFAULT 0");
   }
 
@@ -202,17 +223,23 @@ export class LiveSession extends DurableObject<Env> {
       id: this.meta("id")!,
       title: this.meta("title") ?? "",
       createdAt: Number(this.meta("createdAt") ?? 0),
+      ...this.settings(),
     };
+  }
+
+  private settings() {
+    return { locked: this.meta("locked") === "1", passcode: this.meta("passcodeHash") !== null };
   }
 
   // ---------------------------------------------------------------- RPC
 
-  async create(id: string, title: string, hostHash: string): Promise<boolean> {
+  async create(id: string, title: string, hostHash: string, opts: CreateOptions = { passcode: null }): Promise<boolean> {
     if (this.exists()) return false;
     this.setMeta("id", id);
     this.setMeta("title", title);
     this.setMeta("createdAt", String(Date.now()));
     this.setMeta("hostHash", hostHash);
+    if (opts.passcode !== null) this.setMeta("passcodeHash", await hashPasscode(id, opts.passcode));
     await this.ctx.storage.setAlarm(Date.now() + IDLE_MS);
     return true;
   }
@@ -254,7 +281,9 @@ export class LiveSession extends DurableObject<Env> {
   /** Store a photo someone in the session posted, and show it to everyone. */
   async addPhoto(up: PhotoUpload): Promise<PhotoResult> {
     if (!this.exists() || this.ended()) return { ok: false, status: 404, error: "no such session" };
-    const row = this.sql.exec<{ id: string }>("SELECT id FROM peers WHERE key_hash = ?", up.keyHash).toArray()[0];
+    const row = this.sql
+      .exec<{ id: string }>("SELECT id FROM peers WHERE key_hash = ? AND banned = 0", up.keyHash)
+      .toArray()[0];
     if (!row) return { ok: false, status: 403, error: "join the session before posting photos" };
     await this.prunePhotos();
     const n = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM photos").one().n;
@@ -488,10 +517,40 @@ export class LiveSession extends DurableObject<Env> {
     const isHost = hostHash !== null && sameHex(hostHash, this.meta("hostHash") ?? "");
     const osmUser = h.osmUser ? JSON.stringify(h.osmUser) : null;
 
-    // No awaits from here on: lookup-then-insert must not interleave.
-    const existing = this.sql
-      .exec<{ id: string }>("SELECT id FROM peers WHERE key_hash = ?", keyHash)
+    // Newcomers (not the host, not someone who was here before) have to get
+    // past the lock and the passcode. A returning key is its own proof.
+    const known = this.sql
+      .exec<{ id: string; banned: number }>("SELECT id, banned FROM peers WHERE key_hash = ?", keyHash)
       .toArray()[0];
+    if (known?.banned) return this.refuse(ws, CLOSE.removed, "removed by the host");
+    if (!known && !isHost) {
+      if (this.meta("locked") === "1") return this.refuse(ws, CLOSE.locked, "the host has locked this session");
+      const want = this.meta("passcodeHash");
+      if (want !== null) {
+        const now = Date.now();
+        this.passcodeFails = this.passcodeFails.filter((t) => now - t < 60_000);
+        if (this.passcodeFails.length >= PASSCODE_FAILS_PER_MIN) {
+          return this.refuse(ws, CLOSE.passcode, "too many wrong passcodes, wait a minute", "passcode");
+        }
+        const got = h.passcode === null ? "" : await hashPasscode(this.meta("id") ?? "", h.passcode);
+        if (!sameHex(got, want)) {
+          if (h.passcode !== null) this.passcodeFails.push(Date.now());
+          const why = h.passcode === null ? "this session needs a passcode" : "wrong passcode";
+          return this.refuse(ws, CLOSE.passcode, why, "passcode");
+        }
+      }
+    }
+
+    // No awaits from here on: lookup-then-insert must not interleave.
+    if (!this.exists() || this.ended()) return this.refuse(ws, 4001, "session ended");
+    const existing = this.sql
+      .exec<{ id: string; banned: number }>("SELECT id, banned FROM peers WHERE key_hash = ?", keyHash)
+      .toArray()[0];
+    if (existing?.banned) return this.refuse(ws, CLOSE.removed, "removed by the host");
+    if (!existing) {
+      const n = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM peers").one().n;
+      if (n >= LIMITS.peersPerSession) return this.refuse(ws, CLOSE.full, "this session is full");
+    }
     let id: string;
     if (existing) {
       id = existing.id;
@@ -639,6 +698,16 @@ export class LiveSession extends DurableObject<Env> {
           this.error(ws, "bad_message", "could not remove that photo");
         });
         return;
+      case "kick":
+        return this.onRemovePeer(ws, from, m, false);
+      case "ban":
+        return this.onRemovePeer(ws, from, m, true);
+      case "session.set":
+        this.onSessionSet(ws, from, m).catch((e) => {
+          console.error("session.set failed", e);
+          this.error(ws, "bad_message", "could not change the session");
+        });
+        return;
       case "hello":
         return this.error(ws, "bad_message", "already joined");
       default:
@@ -774,6 +843,76 @@ export class LiveSession extends DurableObject<Env> {
     this.broadcast({ t: "draw.clear", from, mine: m.mine });
   }
 
+  // ---------------------------------------------------------------- host controls
+
+  private requireHost(ws: WebSocket, from: string): boolean {
+    if (this.peer(from)?.host) return true;
+    this.error(ws, "forbidden", "only the host can do that");
+    return false;
+  }
+
+  /** kick: disconnect them (they may come back). ban: also keep them out, and delete what they posted. */
+  private onRemovePeer(ws: WebSocket, from: string, m: Record<string, unknown>, ban: boolean) {
+    if (!this.requireHost(ws, from)) return;
+    const target = typeof m.peer === "string" && /^p\d{1,9}$/.test(m.peer) ? m.peer : null;
+    if (!target) return this.error(ws, "bad_message", `${ban ? "ban" : "kick"} needs a peer id`);
+    const p = this.peer(target);
+    if (!p) return this.error(ws, "bad_message", "no such peer");
+    if (p.host) return this.error(ws, "forbidden", "the host cannot be removed");
+
+    if (ban) {
+      const photos = this.sql.exec<{ id: string }>("SELECT id FROM photos WHERE peer = ?", target).toArray().map((r) => r.id);
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec("UPDATE peers SET banned = 1 WHERE id = ?", target);
+        this.sql.exec("DELETE FROM edits WHERE peer = ?", target);
+        this.sql.exec("DELETE FROM drawings WHERE peer = ?", target);
+        this.sql.exec("DELETE FROM photos WHERE peer = ?", target);
+        this.sql.exec("DELETE FROM chat WHERE json_extract(json, '$.from') = ?", target);
+      });
+      this.selections.delete(target);
+      // Everyone drops the peer and all they posted.
+      this.broadcast({ t: "peer.banned", peer: target, from });
+      const sid = this.meta("id")!;
+      if (photos.length) {
+        this.env.PHOTOS.delete(photos.flatMap((id) => [`${sid}/${id}`, `${sid}/${id}.t`])).catch((e) =>
+          console.error("deleting a banned peer's photos failed", e),
+        );
+      }
+    }
+    for (const sock of this.ctx.getWebSockets()) {
+      if (this.attachment(sock).peer !== target) continue;
+      try {
+        sock.close(CLOSE.removed, "removed by the host");
+      } catch {
+        // already closing
+      }
+    }
+  }
+
+  private async onSessionSet(ws: WebSocket, from: string, m: Record<string, unknown>) {
+    if (!this.requireHost(ws, from)) return;
+    if (m.locked === undefined && m.passcode === undefined) {
+      return this.error(ws, "bad_message", "session.set needs locked and/or passcode");
+    }
+    if (m.locked !== undefined && typeof m.locked !== "boolean") {
+      return this.error(ws, "bad_message", "locked must be a boolean");
+    }
+    let passcode: string | null | undefined;
+    if (m.passcode !== undefined) {
+      passcode = m.passcode === null ? null : parsePasscode(m.passcode);
+      if (passcode === undefined) return this.error(ws, "bad_message", "passcode must be 4–64 printable characters, or null");
+    }
+    const hash = typeof passcode === "string" ? await hashPasscode(this.meta("id") ?? "", passcode) : null;
+    if (!this.exists() || this.ended()) return;
+    if (m.locked !== undefined) this.setMeta("locked", m.locked ? "1" : "0");
+    if (passcode === null) this.sql.exec("DELETE FROM meta WHERE k = 'passcodeHash'");
+    else if (hash !== null) {
+      this.setMeta("passcodeHash", hash);
+      this.passcodeFails = [];
+    }
+    this.broadcast({ t: "session.settings", ...this.settings() });
+  }
+
   // ---------------------------------------------------------------- limits
 
   /** Whether this socket may send a `t` message now. A socket that will not slow down is closed. */
@@ -862,14 +1001,14 @@ export class LiveSession extends DurableObject<Env> {
   private peers(): Peer[] {
     const online = this.onlinePeers();
     return this.sql
-      .exec<PeerRow>("SELECT id, name, color, client, editor, host, osm_user FROM peers ORDER BY num")
+      .exec<PeerRow>("SELECT id, name, color, client, editor, host, osm_user FROM peers WHERE banned = 0 ORDER BY num")
       .toArray()
       .map((r) => this.toPeer(r, online));
   }
 
   private peer(id: string): Peer | null {
     const row = this.sql
-      .exec<PeerRow>("SELECT id, name, color, client, editor, host, osm_user FROM peers WHERE id = ?", id)
+      .exec<PeerRow>("SELECT id, name, color, client, editor, host, osm_user FROM peers WHERE id = ? AND banned = 0", id)
       .toArray()[0];
     return row ? this.toPeer(row, this.onlinePeers()) : null;
   }

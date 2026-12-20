@@ -20,6 +20,7 @@ export const LIMITS = {
   photosPerSession: 300,
   photosPerPeer: 50,
   photoBytesPerSession: 100 * 1024 * 1024,
+  peersPerSession: 300,
   photoBytes: 8 * 1024 * 1024,
   thumbBytes: 512 * 1024,
   captionChars: 280,
@@ -118,6 +119,7 @@ export interface Hello {
   key: string;
   editor: boolean;
   hostToken: string | null;
+  passcode: string | null;
   osmUser: OsmUser | null;
 }
 
@@ -203,6 +205,13 @@ export function parseName(v: unknown): string | null {
   return cleanLine(v, LIMITS.nameChars);
 }
 
+const PASSCODE_RE = /^[\x20-\x7e]{4,64}$/;
+
+/** A passcode: 4–64 printable ASCII chars. undefined if it is not one. */
+export function parsePasscode(v: unknown): string | undefined {
+  return typeof v === "string" && PASSCODE_RE.test(v) ? v : undefined;
+}
+
 export function parseTitle(v: unknown): string | null {
   if (v === undefined || v === null) return "";
   return cleanLine(v, LIMITS.titleChars, 0);
@@ -233,9 +242,14 @@ export function parseHello(v: unknown): Result<Hello> {
     if (typeof v.hostToken !== "string" || v.hostToken.length > 256) return err("hostToken");
     hostToken = v.hostToken;
   }
+  let passcode: string | null = null;
+  if (v.passcode !== undefined && v.passcode !== null) {
+    if (typeof v.passcode !== "string" || v.passcode.length > 64) return err("passcode");
+    passcode = v.passcode;
+  }
   const osmUser = parseOsmUser(v.osmUser);
   if (!osmUser.ok) return err(osmUser.error);
-  return ok({ name, client, key: v.key, editor: v.editor, hostToken, osmUser: osmUser.value });
+  return ok({ name, client, key: v.key, editor: v.editor, hostToken, passcode, osmUser: osmUser.value });
 }
 
 // ---- edits ----
