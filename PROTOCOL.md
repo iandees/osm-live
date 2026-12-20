@@ -108,7 +108,7 @@ The server answers with `welcome`, which is the whole current state:
 ```json
 Peer = {"id": "p1", "name": "ian", "color": "#e6194b",
         "client": "osm-gpui/0.23.0", "editor": true, "host": true,
-        "online": true, "osmUser": {"id": 1234, "name": "iandees"} | null}
+        "owner": true, "online": true, "osmUser": {"id": 1234, "name": "iandees"} | null}
 
 View = {"bbox": [west, south, east, north], "zoom": 17.2}
 ```
@@ -265,10 +265,17 @@ Only the host (`Peer.host`) may send these; others get `forbidden`.
 |---|---|---|
 | `{"t":"kick","peer":"p3"}` | (their socket closes with 4002) | Disconnect someone. They may rejoin. |
 | `{"t":"ban","peer":"p3"}` | `{"t":"peer.banned","peer":"p3","from":"p1"}` | Remove someone for good: their key is refused from now on (4002), and their edits, drawings, photos and chat are deleted. Clients drop the peer and all of it. |
+| `{"t":"promote","peer":"p3"}` | `{"t":"peer","peer":Peer}` | Make someone else a host, so the session carries on if you leave. They keep it across reconnects. |
+| `{"t":"demote","peer":"p3"}` | `{"t":"peer","peer":Peer}` | Take a host's controls away. Only the owner (the host who started it, with the `hostToken`; `Peer.owner`) may, and the owner cannot be demoted. |
+| `{"t":"end"}` | `{"t":"session.end"}`, then every socket closes with 4001 | End the session for everyone, as `DELETE` does. Any host may. |
 | `{"t":"session.set","locked":true}` | `{"t":"session.settings","locked":true,"passcode":true}` | Lock the session: newcomers are refused (4004), but anyone who has been in before can still come back. `false` unlocks. |
 | `{"t":"session.set","passcode":"…" \| null}` | `{"t":"session.settings",…}` | Change the passcode (4–64 printable characters), or remove it with `null`. People already in stay. |
 
-The host cannot be kicked or banned. A banned person who comes back with a
+A host cannot be kicked or banned (demote them first). Hosts and the
+`hostToken` need not be the same person: a session lasts until someone ends
+it, or 24 hours after the last person leaves, so the starter can promote
+another mapper and go. Clients that end the session when their user leaves
+should offer to hand it over instead. A banned person who comes back with a
 new `key` is a newcomer: lock the session, or change the passcode, to stop that.
 
 ### Server messages

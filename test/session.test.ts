@@ -207,7 +207,7 @@ describe("WebSocket protocol", () => {
     expect(wa.self).toBe("p1");
     expect(wa.session).toMatchObject({ id: s.id, title: "t" });
     expect(wa.peers).toEqual([
-      { id: "p1", name: "ann", color: "#e6194b", client: "test/1", editor: true, host: true, online: true, osmUser: { id: 1, name: "ann_osm" } },
+      { id: "p1", name: "ann", color: "#e6194b", client: "test/1", editor: true, host: true, owner: true, online: true, osmUser: { id: 1, name: "ann_osm" } },
     ]);
 
     const { c: b, welcome: wb } = await join(s.id, "bob", { editor: false, client: "web" });
@@ -687,6 +687,54 @@ describe("private sessions and host controls", () => {
     host.send({ t: "kick", peer: "p1" });
     expect((await host.next("error")).message).toMatch(/host cannot/);
     host.close();
+  });
+
+  it("lets the host hand over control, so the session outlives them", async () => {
+    const s = await createSession();
+    const { c: owner } = await hostJoin(s.id, s);
+    const { c: ann } = await join(s.id, "ann");
+    const { c: bob } = await join(s.id, "bob");
+    await owner.next("peer");
+    await owner.next("peer");
+
+    ann.send({ t: "promote", peer: "p3" });
+    expect((await ann.next("error")).code).toBe("forbidden");
+    ann.send({ t: "end" });
+    expect((await ann.next("error")).code).toBe("forbidden");
+
+    owner.send({ t: "promote", peer: "p2" });
+    const made = await ann.next("peer", (m) => m.peer.id === "p2");
+    expect(made.peer).toMatchObject({ host: true, owner: false });
+
+    // Ann can now act as host, but cannot demote, kick or end the owner.
+    ann.send({ t: "kick", peer: "p1" });
+    expect((await ann.next("error")).code).toBe("forbidden");
+    ann.send({ t: "demote", peer: "p1" });
+    expect((await ann.next("error")).message).toMatch(/owner/);
+    ann.send({ t: "session.set", locked: true });
+    expect(await bob.next("session.settings", (m) => m.locked === true)).toBeTruthy();
+
+    // The owner leaves; the session stays, and Ann can still run it.
+    owner.close();
+    await new Promise((r) => setTimeout(r, 50));
+    expect((await (await fetchApi(`/api/sessions/${s.id}`)).json<Msg>()).ended).toBe(false);
+    ann.send({ t: "kick", peer: "p3" });
+    expect((await bob.closed).code).toBe(4002);
+
+    // She stays a host across a reconnect, and the owner can take it back.
+    const back = await join(s.id, "ann");
+    expect(back.welcome.peers.find((p: Msg) => p.id === "p2")).toMatchObject({ host: true });
+    const { c: owner2 } = await hostJoin(s.id, s);
+    owner2.send({ t: "demote", peer: "p2" });
+    expect((await back.c.next("peer", (m) => m.peer.id === "p2" && !m.peer.host)).peer.host).toBe(false);
+
+    // A host who is not the owner can end it from the socket.
+    owner2.send({ t: "promote", peer: "p2" });
+    await back.c.next("peer", (m) => m.peer.id === "p2" && m.peer.host);
+    back.c.send({ t: "end" });
+    expect((await owner2.closed).code).toBe(4001);
+    expect((await (await fetchApi(`/api/sessions/${s.id}`)).json<Msg>()).ended).toBe(true);
+    ann.close();
   });
 
   it("drops messages over the rate limit and closes sockets that keep going", async () => {

@@ -113,6 +113,7 @@ interface PeerRow {
   client: string;
   editor: number;
   host: number;
+  owner: number;
   osm_user: string | null;
   [k: string]: SqlStorageValue;
 }
@@ -161,6 +162,7 @@ export class LiveSession extends DurableObject<Env> {
         client TEXT NOT NULL,
         editor INTEGER NOT NULL,
         host INTEGER NOT NULL,
+        owner INTEGER NOT NULL DEFAULT 0,
         osm_user TEXT,
         banned INTEGER NOT NULL DEFAULT 0
       );
@@ -191,12 +193,15 @@ export class LiveSession extends DurableObject<Env> {
     `);
     // Sessions made before these columns existed.
     this.addColumn("peers", "banned", "INTEGER NOT NULL DEFAULT 0");
+    if (this.addColumn("peers", "owner", "INTEGER NOT NULL DEFAULT 0")) this.sql.exec("UPDATE peers SET owner = host");
     this.addColumn("photos", "bytes", "INTEGER NOT NULL DEFAULT 0");
   }
 
-  private addColumn(table: string, column: string, def: string) {
+  /** Whether it had to add the column. */
+  private addColumn(table: string, column: string, def: string): boolean {
     const has = this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column);
     if (!has) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+    return !has;
   }
 
   // ---------------------------------------------------------------- meta
@@ -253,6 +258,11 @@ export class LiveSession extends DurableObject<Env> {
   async end(hostHash: string): Promise<EndResult> {
     if (!this.exists() || this.ended()) return "not_found";
     if (!sameHex(hostHash, this.meta("hostHash") ?? "")) return "forbidden";
+    await this.endSession();
+    return "ok";
+  }
+
+  private async endSession() {
     const sockets = this.ctx.getWebSockets();
     for (const ws of sockets) this.send(ws, { t: "session.end" });
     for (const ws of sockets) {
@@ -273,7 +283,6 @@ export class LiveSession extends DurableObject<Env> {
     this.setMeta("ended", "1");
     await this.ctx.storage.setAlarm(Date.now() + IDLE_MS);
     this.selections.clear();
-    return "ok";
   }
 
   // ---------------------------------------------------------------- photos
@@ -555,10 +564,11 @@ export class LiveSession extends DurableObject<Env> {
     if (existing) {
       id = existing.id;
       this.sql.exec(
-        "UPDATE peers SET name = ?, client = ?, editor = ?, host = MAX(host, ?), osm_user = ? WHERE id = ?",
+        "UPDATE peers SET name = ?, client = ?, editor = ?, host = MAX(host, ?), owner = MAX(owner, ?), osm_user = ? WHERE id = ?",
         h.name,
         h.client,
         h.editor ? 1 : 0,
+        isHost ? 1 : 0,
         isHost ? 1 : 0,
         osmUser,
         id,
@@ -568,7 +578,7 @@ export class LiveSession extends DurableObject<Env> {
         this.sql.exec<{ n: number }>("SELECT COALESCE(MAX(num), 0) + 1 AS n FROM peers").one().n;
       id = `p${num}`;
       this.sql.exec(
-        "INSERT INTO peers (num, id, key_hash, name, color, client, editor, host, osm_user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO peers (num, id, key_hash, name, color, client, editor, host, owner, osm_user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         num,
         id,
         keyHash,
@@ -576,6 +586,7 @@ export class LiveSession extends DurableObject<Env> {
         colorFor(num),
         h.client,
         h.editor ? 1 : 0,
+        isHost ? 1 : 0,
         isHost ? 1 : 0,
         osmUser,
       );
@@ -702,6 +713,17 @@ export class LiveSession extends DurableObject<Env> {
         return this.onRemovePeer(ws, from, m, false);
       case "ban":
         return this.onRemovePeer(ws, from, m, true);
+      case "promote":
+        return this.onSetHost(ws, from, m, true);
+      case "demote":
+        return this.onSetHost(ws, from, m, false);
+      case "end":
+        if (!this.requireHost(ws, from)) return;
+        this.endSession().catch((e) => {
+          console.error("end failed", e);
+          this.error(ws, "bad_message", "could not end the session");
+        });
+        return;
       case "session.set":
         this.onSessionSet(ws, from, m).catch((e) => {
           console.error("session.set failed", e);
@@ -889,6 +911,22 @@ export class LiveSession extends DurableObject<Env> {
     }
   }
 
+  /** Hand host powers to another peer, or take them back (owner only: the owner cannot lose them). */
+  private onSetHost(ws: WebSocket, from: string, m: Record<string, unknown>, make: boolean) {
+    const me = this.peer(from);
+    if (!me?.host || (!make && !me.owner)) {
+      return this.error(ws, "forbidden", make ? "only a host can make someone a host" : "only the session's owner can remove a host");
+    }
+    const target = typeof m.peer === "string" && /^p\d{1,9}$/.test(m.peer) ? m.peer : null;
+    if (!target) return this.error(ws, "bad_message", `${make ? "promote" : "demote"} needs a peer id`);
+    const p = this.peer(target);
+    if (!p) return this.error(ws, "bad_message", "no such peer");
+    if (p.owner && !make) return this.error(ws, "forbidden", "the owner cannot be demoted");
+    if (p.host === make) return;
+    this.sql.exec("UPDATE peers SET host = ? WHERE id = ?", make ? 1 : 0, target);
+    this.broadcast({ t: "peer", peer: this.peer(target) });
+  }
+
   private async onSessionSet(ws: WebSocket, from: string, m: Record<string, unknown>) {
     if (!this.requireHost(ws, from)) return;
     if (m.locked === undefined && m.passcode === undefined) {
@@ -993,6 +1031,7 @@ export class LiveSession extends DurableObject<Env> {
       client: row.client,
       editor: row.editor === 1,
       host: row.host === 1,
+      owner: row.owner === 1,
       online: online.has(row.id),
       osmUser,
     };
@@ -1001,14 +1040,14 @@ export class LiveSession extends DurableObject<Env> {
   private peers(): Peer[] {
     const online = this.onlinePeers();
     return this.sql
-      .exec<PeerRow>("SELECT id, name, color, client, editor, host, osm_user FROM peers WHERE banned = 0 ORDER BY num")
+      .exec<PeerRow>("SELECT id, name, color, client, editor, host, owner, osm_user FROM peers WHERE banned = 0 ORDER BY num")
       .toArray()
       .map((r) => this.toPeer(r, online));
   }
 
   private peer(id: string): Peer | null {
     const row = this.sql
-      .exec<PeerRow>("SELECT id, name, color, client, editor, host, osm_user FROM peers WHERE id = ? AND banned = 0", id)
+      .exec<PeerRow>("SELECT id, name, color, client, editor, host, owner, osm_user FROM peers WHERE id = ? AND banned = 0", id)
       .toArray()[0];
     return row ? this.toPeer(row, this.onlinePeers()) : null;
   }

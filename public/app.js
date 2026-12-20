@@ -882,6 +882,22 @@ function renderPeople() {
       row.append(locate);
     }
     if (me()?.host && p.id !== state.self && !p.host) {
+      row.append(
+        el("button", {
+          class: "btn btn-small",
+          type: "button",
+          title: `Give ${p.name} the host's controls, so the session carries on if you leave`,
+          text: "Make host",
+          onclick: () => confirm(`Make ${p.name} a host? They can kick and ban people, lock the session and end it.`) && send({ t: "promote", peer: p.id }),
+        }),
+      );
+    }
+    if (me()?.owner && p.host && !p.owner && p.id !== state.self) {
+      row.append(
+        el("button", { class: "btn btn-small", type: "button", text: "Remove host", title: `Take ${p.name}'s host controls away`, onclick: () => send({ t: "demote", peer: p.id }) }),
+      );
+    }
+    if (me()?.host && p.id !== state.self && !p.host) {
       const act = (verb, what) =>
         el("button", {
           class: "btn btn-small",
@@ -1369,6 +1385,11 @@ $("clear-mine").addEventListener("click", () => {
   const n = [...state.drawings.values()].filter((d) => d.from === state.self).length;
   if (!n) return toast("You haven't drawn anything");
   if (confirm(`Remove your ${n} drawing${n === 1 ? "" : "s"}?`)) send({ t: "draw.clear", mine: true });
+});
+$("end-session").addEventListener("click", () => {
+  const others = [...state.peers.values()].filter((p) => p.online && p.id !== state.self).length;
+  const extra = others ? ` ${others} ${others === 1 ? "person is" : "people are"} still here.` : "";
+  if (confirm(`End this session for everyone? Everything in it is deleted.${extra} (To leave and keep it going, make someone else a host first.)`)) send({ t: "end" });
 });
 $("lock-toggle").addEventListener("click", () => send({ t: "session.set", locked: !state.session?.locked }));
 $("passcode-set").addEventListener("click", () => {

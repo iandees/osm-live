@@ -77,6 +77,8 @@ export interface Peer {
   client: string;
   editor: boolean;
   host: boolean;
+  /** Started the session (has its host token): the one host who cannot be demoted. */
+  owner: boolean;
   online: boolean;
   osmUser: OsmUser | null;
 }
