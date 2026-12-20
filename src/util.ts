@@ -52,3 +52,25 @@ export const PALETTE = [
 ];
 
 export const colorFor = (n: number): string => PALETTE[(n - 1) % PALETTE.length];
+
+/** Allows bursts of up to `capacity`, then `perSec` on average. */
+export class TokenBucket {
+  private tokens: number;
+  private at: number;
+  constructor(
+    private capacity: number,
+    private perSec: number,
+    now = Date.now(),
+  ) {
+    this.tokens = capacity;
+    this.at = now;
+  }
+
+  take(now = Date.now()): boolean {
+    this.tokens = Math.min(this.capacity, this.tokens + ((now - this.at) / 1000) * this.perSec);
+    this.at = now;
+    if (this.tokens < 1) return false;
+    this.tokens -= 1;
+    return true;
+  }
+}

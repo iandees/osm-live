@@ -36,10 +36,20 @@ Text frames, one JSON object each, with a `t` (type) field. Coordinates are
 always `[lon, lat]` in WGS84, as in GeoJSON. The literal text frame `ping` is
 answered with `pong` (without waking the session), for keep-alives.
 
+### Limits on abuse
+
+Per client address, per minute: 10 sessions created, 12 photos posted, 60
+sockets opened (`429` beyond that). Per socket, messages over a rate are
+dropped with `error` code `rate_limited`: cursor, view and location
+(burst of 60, 40 a second), chat and `uploaded` (burst of 5, one every two seconds)
+and everything else (burst of 60, 20 a second). A socket that keeps going
+(100 dropped messages with no 10-second pause) is closed with 4008. A session holds at most
+50 photos per person and 100 MB of photos in all.
+
 ### Joining
 
-The first frame a client sends must be `hello`; anything else first closes
-the socket with code 4000.
+The first frame a client sends must be `hello`, within 10 seconds of
+connecting; anything else first, or nothing, closes the socket with code 4000.
 
 ```json
 {"t": "hello",
@@ -228,10 +238,13 @@ uploaded.
 
 ### Server messages
 
-- `{"t":"error","code":"too_big"|"bad_message"|"forbidden"|"limit","message":"…"}`
+- `{"t":"error","code":"too_big"|"bad_message"|"forbidden"|"limit"|"rate_limited","message":"…"}`
   for a refused frame; the connection stays open.
 - `{"t":"session.end"}` when the host ends the session; the server then
   closes every socket with code 4001.
+
+Close codes: 4000 bad first frame, or no hello in time; 4001 ended or
+expired; 4008 sending too fast.
 
 ## Joining through Remote Control
 

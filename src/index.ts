@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { LIMITS, PHOTO_ID_RE, PHOTO_TYPES, parseCaption, parseLonLat, parseTitle } from "./protocol";
 import { LiveSession, type Env } from "./session";
@@ -18,7 +18,20 @@ app.use(
   }),
 );
 
+/** Too many from one address in a minute? (Not applied without an address: local dev and tests.) */
+async function limited(c: Context<{ Bindings: Env }>, limiter: RateLimit | undefined): Promise<boolean> {
+  const ip = c.req.header("CF-Connecting-IP");
+  if (!limiter || !ip) return false;
+  return !(await limiter.limit({ key: ip })).success;
+}
+
+const tooMany = (c: Context<{ Bindings: Env }>) => {
+  c.header("Retry-After", "60");
+  return c.json({ error: "too many requests, try again in a minute" }, 429);
+};
+
 app.post("/api/sessions", async (c) => {
+  if (await limited(c, c.env.CREATE_LIMIT)) return tooMany(c);
   let title = "";
   const text = await c.req.text();
   if (text.trim()) {
@@ -76,6 +89,7 @@ app.get("/api/sessions/:id/ws", async (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") {
     return c.text("expected a WebSocket upgrade", 426);
   }
+  if (await limited(c, c.env.CONNECT_LIMIT)) return c.text("too many connections, try again in a minute", 429);
   return c.env.SESSIONS.getByName(id).fetch(c.req.raw);
 });
 
@@ -98,6 +112,7 @@ app.post("/api/sessions/:id/photos", async (c) => {
   if (!SESSION_ID_RE.test(id)) return c.json({ error: "not found" }, 404);
   const key = c.req.header("X-Live-Key") ?? "";
   if (!/^[\x21-\x7e]{16,64}$/.test(key)) return c.json({ error: "needs X-Live-Key" }, 401);
+  if (await limited(c, c.env.PHOTO_LIMIT)) return tooMany(c);
   const length = Number(c.req.header("Content-Length") ?? 0);
   if (length > LIMITS.photoBytes + LIMITS.thumbBytes + 64 * 1024) return c.json({ error: "photo too big" }, 413);
   let form: Record<string, unknown>;

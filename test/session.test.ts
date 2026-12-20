@@ -560,3 +560,42 @@ describe("WebSocket protocol", () => {
     expect((await fetchApi(`/api/sessions/${s.id}`)).status).toBe(404);
   });
 });
+
+describe("abuse limits", () => {
+  it("drops messages over the rate limit and closes sockets that keep going", async () => {
+    const s = await createSession();
+    const { c: ann } = await join(s.id, "ann");
+    const { c: bob } = await join(s.id, "bob");
+    await ann.next("peer");
+    for (let i = 0; i < 20; i++) ann.send({ t: "chat", text: `m${i}` });
+    expect((await ann.next("error")).code).toBe("rate_limited");
+    let got = 0;
+    while (!(await bob.none("chat", 200))) got++;
+    expect(got).toBeLessThan(10);
+    expect(got).toBeGreaterThan(0);
+
+    for (let i = 0; i < 400; i++) ann.send({ t: "chat", text: "spam" });
+    expect((await ann.closed).code).toBe(4008);
+    bob.close();
+  });
+
+  it("closes a socket that never says hello", async () => {
+    const s = await createSession();
+    const silent = await connect(s.id);
+    const { c: ann } = await join(s.id, "ann");
+    const closed = await silent.closed;
+    expect(closed.code).toBe(4000);
+    expect(closed.reason).toMatch(/hello/);
+    // Someone who did say hello is left alone.
+    expect(ann.ws.readyState).toBe(WebSocket.OPEN);
+    ann.close();
+  }, 20_000);
+
+  it("caps photos per person", async () => {
+    const s = await createSession();
+    await join(s.id, "ann");
+    for (let i = 0; i < 50; i++) expect((await postPhoto(s.id, key("ann"))).status).toBe(201);
+    const res = await postPhoto(s.id, key("ann"));
+    expect(res.status).toBe(409);
+  });
+});

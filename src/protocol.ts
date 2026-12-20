@@ -18,6 +18,8 @@ export const LIMITS = {
   tagCount: 500,
   tagChars: 255,
   photosPerSession: 300,
+  photosPerPeer: 50,
+  photoBytesPerSession: 100 * 1024 * 1024,
   photoBytes: 8 * 1024 * 1024,
   thumbBytes: 512 * 1024,
   captionChars: 280,

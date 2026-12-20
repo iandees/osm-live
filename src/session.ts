@@ -24,13 +24,17 @@ import {
   PHOTO_ID_RE,
   PHOTO_TTL_MS,
 } from "./protocol";
-import { colorFor, randomId, sameHex, sha256Hex } from "./util";
+import { TokenBucket, colorFor, randomId, sameHex, sha256Hex } from "./util";
 
 export interface Env {
   SESSIONS: DurableObjectNamespace<LiveSession>;
   /** Photo bytes, at `<session id>/<photo id>` and `<session id>/<photo id>.t` (thumbnail). */
   PHOTOS: R2Bucket;
   ASSETS?: Fetcher;
+  /** Rate limits per client IP; absent in tests and local dev. */
+  CREATE_LIMIT?: RateLimit;
+  PHOTO_LIMIT?: RateLimit;
+  CONNECT_LIMIT?: RateLimit;
 }
 
 export interface PhotoUpload {
@@ -51,10 +55,38 @@ export type PhotoResult =
 /** Deleted this long after the last socket goes away. */
 export const IDLE_MS = 24 * 60 * 60 * 1000;
 const MAX_SOCKETS = 500;
+/** A socket that has not said hello by now is closed. */
+export const HELLO_MS = 10_000;
+
+/** WebSocket close codes, besides 4000 (bad first frame) and 4001 (ended). */
+export const CLOSE = {
+  tooFast: 4008, // kept sending faster than the limits
+} as const;
+
+/** Messages a socket may send: [burst, per second]. Over it, they are dropped. */
+const RATES = {
+  move: [60, 40], // cursor, view, location
+  chat: [5, 0.5], // chat, uploaded
+  action: [60, 20], // everything else
+} as const;
+/** Dropped messages (with no pause of 10 s) before the socket is closed. */
+const STRIKES_TO_CLOSE = 100;
+
+type RateClass = keyof typeof RATES;
+interface Limiter {
+  buckets: Record<RateClass, TokenBucket>;
+  strikes: number;
+  lastStrike: number;
+  lastWarned: number;
+}
+const rateClass = (t: string): RateClass =>
+  t === "cursor" || t === "view" || t === "location" ? "move" : t === "chat" || t === "uploaded" ? "chat" : "action";
 
 /** Kept on each socket so it survives hibernation (2 KiB max). */
 interface Attachment {
   peer?: string;
+  /** When it connected, to close it if it never says hello. */
+  at?: number;
   cursor?: LonLat | null;
   view?: View | null;
   /** Only ever kept here, never stored: it goes when the socket does. */
@@ -72,7 +104,7 @@ interface PeerRow {
   [k: string]: SqlStorageValue;
 }
 
-type ErrorCode = "too_big" | "bad_message" | "forbidden" | "limit";
+type ErrorCode = "too_big" | "bad_message" | "forbidden" | "limit" | "rate_limited";
 
 export type EndResult = "ok" | "forbidden" | "not_found";
 
@@ -88,6 +120,8 @@ export class LiveSession extends DurableObject<Env> {
   private sql: SqlStorage;
   /** Selections are not in the attachment (they can be big); lost on hibernation. */
   private selections = new Map<string, string[]>();
+  /** Per-socket message limits; in memory, so a hibernated socket starts with a full allowance. */
+  private limiters = new WeakMap<WebSocket, Limiter>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -131,9 +165,17 @@ export class LiveSession extends DurableObject<Env> {
         id TEXT NOT NULL UNIQUE,
         peer TEXT NOT NULL,
         ts INTEGER NOT NULL,
-        json TEXT NOT NULL
+        json TEXT NOT NULL,
+        bytes INTEGER NOT NULL DEFAULT 0
       );
     `);
+    // Sessions made before this column existed.
+    this.addColumn("photos", "bytes", "INTEGER NOT NULL DEFAULT 0");
+  }
+
+  private addColumn(table: string, column: string, def: string) {
+    const has = this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column);
+    if (!has) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
   }
 
   // ---------------------------------------------------------------- meta
@@ -219,6 +261,15 @@ export class LiveSession extends DurableObject<Env> {
     if (n >= LIMITS.photosPerSession) {
       return { ok: false, status: 409, error: `at most ${LIMITS.photosPerSession} photos per session` };
     }
+    const mine = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM photos WHERE peer = ?", row.id).one().n;
+    if (mine >= LIMITS.photosPerPeer) {
+      return { ok: false, status: 409, error: `at most ${LIMITS.photosPerPeer} photos per person` };
+    }
+    const bytes = up.photo.byteLength + up.thumb.byteLength;
+    const used = this.sql.exec<{ n: number }>("SELECT COALESCE(SUM(bytes), 0) AS n FROM photos").one().n;
+    if (used + bytes > LIMITS.photoBytesPerSession) {
+      return { ok: false, status: 409, error: `at most ${LIMITS.photoBytesPerSession >> 20} MB of photos per session` };
+    }
     const sid = this.meta("id")!;
     const id = `ph${randomId(14)}`;
     const meta = { httpMetadata: { contentType: up.type }, customMetadata: { session: sid, peer: row.id } };
@@ -232,7 +283,14 @@ export class LiveSession extends DurableObject<Env> {
       return { ok: false, status: 404, error: "no such session" };
     }
     const photo: Photo = { id, from: row.id, ts: Date.now(), at: up.at, caption: up.caption, w: up.w, h: up.h };
-    this.sql.exec("INSERT INTO photos (id, peer, ts, json) VALUES (?, ?, ?, ?)", id, row.id, photo.ts, JSON.stringify(photo));
+    this.sql.exec(
+      "INSERT INTO photos (id, peer, ts, json, bytes) VALUES (?, ?, ?, ?, ?)",
+      id,
+      row.id,
+      photo.ts,
+      JSON.stringify(photo),
+      bytes,
+    );
     this.broadcast({ t: "photo.add", photo });
     return { ok: true, photo };
   }
@@ -284,7 +342,36 @@ export class LiveSession extends DurableObject<Env> {
     await this.env.PHOTOS.delete([`${sid}/${id}`, `${sid}/${id}.t`]);
   }
 
+  /** When the soonest socket that has yet to say hello runs out of time, if there is one. */
+  private nextHelloDeadline(): number | null {
+    let soonest: number | null = null;
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = this.attachment(ws);
+      if (a.peer || ws.readyState !== WebSocket.OPEN) continue;
+      const due = (a.at ?? 0) + HELLO_MS;
+      if (soonest === null || due < soonest) soonest = due;
+    }
+    return soonest;
+  }
+
+  /** The alarm is both the idle timeout and the hello timeout: set it for whichever is first. */
+  private async armAlarm() {
+    const hello = this.nextHelloDeadline();
+    await this.ctx.storage.setAlarm(hello === null ? Date.now() + IDLE_MS : Math.min(hello, Date.now() + IDLE_MS));
+  }
+
   async alarm(): Promise<void> {
+    // Close sockets that never said hello. If any were waiting, this wake-up
+    // was for them, not for idleness.
+    if (this.nextHelloDeadline() !== null) {
+      const now = Date.now();
+      for (const ws of this.ctx.getWebSockets()) {
+        const a = this.attachment(ws);
+        if (a.peer || ws.readyState !== WebSocket.OPEN || (a.at ?? 0) + HELLO_MS > now) continue;
+        this.refuse(ws, 4000, "no hello within 10 seconds", "bad_message");
+      }
+      return this.armAlarm();
+    }
     if (!this.ended() && this.liveSockets().length > 0) {
       await this.prunePhotos();
       await this.ctx.storage.setAlarm(Date.now() + IDLE_MS);
@@ -319,9 +406,10 @@ export class LiveSession extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({} satisfies Attachment);
-    // Somebody connected: the session is not idle.
-    await this.ctx.storage.setAlarm(Date.now() + IDLE_MS);
+    server.serializeAttachment({ at: Date.now() } satisfies Attachment);
+    // Somebody connected: the session is not idle (and the alarm will check
+    // that they say hello, which a timer could not do across hibernation).
+    await this.armAlarm();
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -345,6 +433,7 @@ export class LiveSession extends DurableObject<Env> {
     if (!isObject(msg) || typeof msg.t !== "string") {
       return this.error(ws, "bad_message", "a message needs a string t");
     }
+    if (!this.allow(ws, msg.t)) return;
     try {
       this.dispatch(ws, att.peer, att, msg);
     } catch (e) {
@@ -376,7 +465,7 @@ export class LiveSession extends DurableObject<Env> {
       if (p) this.broadcast({ t: "peer", peer: { ...p, online: false } }, ws);
     }
     if (this.liveSockets(ws).length === 0) {
-      await this.ctx.storage.setAlarm(Date.now() + IDLE_MS);
+      await this.armAlarm();
     }
   }
 
@@ -683,6 +772,41 @@ export class LiveSession extends DurableObject<Env> {
       this.sql.exec("DELETE FROM drawings");
     }
     this.broadcast({ t: "draw.clear", from, mine: m.mine });
+  }
+
+  // ---------------------------------------------------------------- limits
+
+  /** Whether this socket may send a `t` message now. A socket that will not slow down is closed. */
+  private allow(ws: WebSocket, t: string): boolean {
+    const now = Date.now();
+    let lim = this.limiters.get(ws);
+    if (!lim) {
+      const mk = (c: RateClass) => new TokenBucket(RATES[c][0], RATES[c][1], now);
+      lim = { buckets: { move: mk("move"), chat: mk("chat"), action: mk("action") }, strikes: 0, lastStrike: 0, lastWarned: 0 };
+      this.limiters.set(ws, lim);
+    }
+    if (lim.buckets[rateClass(t)].take(now)) return true;
+    if (now - lim.lastStrike > 10_000) lim.strikes = 0;
+    lim.lastStrike = now;
+    if (++lim.strikes >= STRIKES_TO_CLOSE) {
+      this.refuse(ws, CLOSE.tooFast, "sending too fast", "rate_limited");
+      return false;
+    }
+    if (now - lim.lastWarned > 1000) {
+      lim.lastWarned = now;
+      this.error(ws, "rate_limited", "slow down: messages are being dropped");
+    }
+    return false;
+  }
+
+  /** Tell the client why, then close. */
+  private refuse(ws: WebSocket, code: number, reason: string, errorCode: ErrorCode = "forbidden") {
+    this.error(ws, errorCode, reason);
+    try {
+      ws.close(code, reason.slice(0, 100));
+    } catch {
+      // ignore
+    }
   }
 
   // ---------------------------------------------------------------- helpers

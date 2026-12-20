@@ -31,6 +31,12 @@
 			"bucket_name": "osm-live-photos"
 		}
 	],
+	// Per client IP, in each Cloudflare location. `period` can only be 10 or 60.
+	"ratelimits": [
+		{ "name": "CREATE_LIMIT", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } },
+		{ "name": "PHOTO_LIMIT", "namespace_id": "1002", "simple": { "limit": 12, "period": 60 } },
+		{ "name": "CONNECT_LIMIT", "namespace_id": "1003", "simple": { "limit": 60, "period": 60 } }
+	],
 	"durable_objects": {
 		"bindings": [
 			{
